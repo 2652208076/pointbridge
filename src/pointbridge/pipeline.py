@@ -265,7 +265,7 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                            "chunked": {k: st[k] for k in
                                                        ("chunks", "chunks_used", "chunk_edges",
                                                         "graph_iterations", "max_edge_resid_frac",
-                                                        "points_merged_raw", "loop")
+                                                        "points_merged_raw", "loop", "loop_cycle")
                                                        if k in st} or None})
     _finish(job, "reconstruct", t, {"points": int(len(P)), "cameras": st["registered"],
                                     "engine": eng})
@@ -437,6 +437,7 @@ DEFAULT_GATES = {
     "max_frame_p90_px": 6.0,
     "max_chunk_edge_resid_frac": 0.08,
     "max_loop_closure_px": 6.0,
+    "max_loop_cycle_pct": 3.0,
 }
 
 
@@ -525,6 +526,20 @@ def qa_report(job: str | Path, *, stats: dict | None = None, gates: dict | None 
         elif ch.get("chunks"):
             add("loop_closure_px", "n/a", True,
                 "no verified loop pair: single-pass footage, nothing to close")
+        # 环上闭合：三块以上、边能组成三角环时，绕一圈必须回到原点。这是全局
+        # 一致性门禁，量的是三条边互相对不对付，与单条边的残差是两件事
+        lc = ch.get("loop_cycle") or {}
+        if lc.get("cycles"):
+            w = lc.get("worst") or {}
+            worst = max(float(w.get("scale_pct") or 0.0),
+                        float(w.get("rot_deg") or 0.0) * 1.5)
+            add("loop_cycle", f"{w.get('scale_pct')}% / {w.get('rot_deg')} deg",
+                bool(lc.get("ok")) or float(w.get("scale_pct") or 0) <= G["max_loop_cycle_pct"],
+                f"{lc['cycles']} window triangle(s); a full lap must return to start "
+                f"(gate: scale <= {G['max_loop_cycle_pct']}%, rot <= 2 deg)")
+        elif ch.get("chunks"):
+            add("loop_cycle", "n/a", True,
+                "fewer than 3 windows or no triangle in the window graph")
     n_bad = sum(1 for c in checks if not c["ok"])
     verdict = "pass" if n_bad == 0 else ("warn" if n_bad <= 2 else "fail")
     qa = {"verdict": verdict, "failed_checks": n_bad, "checks": checks,

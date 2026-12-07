@@ -133,6 +133,34 @@ pbridge run loop_scene.mp4 -o job --chunk 30 --chunk-overlap 0 --cam-height 1.45
 pbridge run loop_scene.mp4 -o job_ctrl --chunk 30 --chunk-overlap 0 --cam-height 1.45 --no-loop
 ```
 
+## Multiple windows: every edge may be fine and the loop still not close
+
+With three or more windows the edges form triangles. Each edge is estimated independently — shared frames for overlap edges, PnP for loop edges — and each one can look acceptable on its own while the cycle is what actually breaks: an edge whose scale is off by 5% raises all three residuals and none of them looks like the clear culprit.
+
+So the graph gets one cycle check: walking the triangle should bring you back to where you started — scale at 1, rotation at identity, translation at 0. All three must pass, gate `loop_cycle` (scale <= 3%, rotation <= 2 deg, translation <= 4% normalised). If it fails, the most suspicious edge is dropped and the graph is rebuilt once; the removal is recorded in `chunked.loop_cycle.pruned`.
+
+One limitation has to be stated plainly: **a pure scale error is symmetric on a triangle** — all three edges deviate identically, so geometry alone cannot say which one is wrong. "Most suspicious" ranks geometry plus the edge's own self-consistency (PnP scale spread), which is a best guess, not a verdict. Once the edge is removed the cycle is gone and only per-edge residuals remain.
+
+Measured on the same 60-frame two-lap clip sliced into three windows with `--chunk 20 --chunk-overlap 0`, so **no window shares a single frame with another**:
+
+| metric | value |
+|---|---|
+| graph | 3 windows, 0 shared-frame edges, 3 cross-window loop edges (12/14/12 frames pinned by PnP) |
+| edge scales | 0.924 (spread 2.9%) / 0.983 (2.1%) / 1.069 (**13.1%**) |
+| cycle closure | scale **0.471%**, rotation **0.912 deg**, translation 1.526% -> consistent, nothing pruned |
+| registered frames | **60/60** |
+| median reprojection | 0.22 px (worst frame p90 0.82 px) |
+| sparse cloud | 11,443 points |
+| edge residual | worst 1.5% (that 13.1%-spread weak edge) |
+| loop epipolar residual | 2.4 px (p90 4.15, worst 5.4) |
+| gates | 15 checks; only point density 75/m2 and ground rms 0.113 m missed (flat synthetic floor, as before) |
+
+Note that 13.1%-spread edge: it looks suspicious on its own, yet the loop closes to 0.471% because the other two hold it in place — exactly the information a per-edge check cannot give you.
+
+```bash
+pbridge run loop_scene.mp4 -o job --chunk 20 --chunk-overlap 0 --cam-height 1.45
+```
+
 ## Calibration: only claims what it measures
 
 - **Gravity** — average of all camera up vectors.

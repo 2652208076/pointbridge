@@ -79,3 +79,57 @@ def test_estimate_edge_refuses_single_frame():
     a, b, pairs, *_ = _two_chunks()
     e = loopgraph.estimate_edge(a, b, pairs[:1], K)
     assert e is None, "one bridged frame cannot fix scale; it must refuse"
+
+
+# ---------------------------------------------------------------------------
+# 环上闭合：三条边绕着三角走一圈必须回到原点
+
+def _rot(axis, deg):
+    c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    if axis == "z":
+        return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+    if axis == "y":
+        return np.array([[c, 0, s], [0, 1.0, 0], [-s, 0, c]])
+    return np.array([[1.0, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def _triangle():
+    """三块 A/B/C，两个独立估的边 + 一条由它们合成出来的边（真值一致）。"""
+    e_ab = {"a": 0, "b": 1, "type": "loop", "s": 1.1, "R": _rot("z", 12.0),
+            "t": np.array([0.30, 0.10, 0.02])}
+    e_bc = {"a": 1, "b": 2, "type": "loop", "s": 0.9, "R": _rot("y", -8.0),
+            "t": np.array([-0.20, 0.40, 0.05])}
+    e_ac = {**loopgraph.compose(e_bc, e_ab), "a": 0, "b": 2, "type": "loop"}
+    return [e_ab, e_bc, e_ac]
+
+
+def test_cycle_check_consistent_triangle():
+    edges = _triangle()
+    cyc = loopgraph.cycle_check(edges)
+    assert cyc["cycles"] == 1
+    assert cyc["ok"] is True, cyc["worst"]
+    w = cyc["worst"]
+    assert w["scale_pct"] < 0.01 and w["rot_deg"] < 0.05 and w["trans_pct"] < 0.01
+
+
+def test_cycle_check_catches_bad_edge():
+    edges = _triangle()
+    edges[2]["s"] *= 1.05                    # 把第 0-2 条边的尺度掰歪 5%
+    cyc = loopgraph.cycle_check(edges)
+    assert cyc["cycles"] == 1
+    assert cyc["ok"] is False
+    assert abs(cyc["worst"]["scale_pct"] - 5.0) < 0.6, cyc["worst"]
+    # 纯尺度误差在三角环上是对称的（三条边都会显示 5%），只能给出"最可疑"的
+    # 一条，不能保证一定指对；但砍掉任何一条都必须让环消失
+    assert cyc["prune"] in ([0, 1], [1, 2], [0, 2]), cyc["prune"]
+    rest = [e for e in edges if (int(e["a"]), int(e["b"])) != tuple(cyc["prune"])]
+    assert loopgraph.cycle_check(rest)["cycles"] == 0
+
+
+def test_compose_inverse_roundtrip():
+    e = {"s": 1.3, "R": _rot("x", 5.0), "t": np.array([0.2, -0.7, 0.4])}
+    eye = loopgraph.compose(e, loopgraph.inverse(e))
+    assert abs(eye["s"] - 1.0) < 1e-9
+    assert np.linalg.norm(eye["t"]) < 1e-9
+    ang = np.degrees(np.arccos(np.clip((np.trace(eye["R"]) - 1) / 2, -1, 1)))
+    assert ang < 1e-6

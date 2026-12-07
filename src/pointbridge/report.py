@@ -154,12 +154,24 @@ def render_html(d: dict) -> str:
     if d["chunked"].get("chunks"):
         loop_edges = sum(1 for e in (d["chunked"].get("chunk_edges") or [])
                          if e.get("type") == "loop")
+        lc = d["chunked"].get("loop_cycle") or {}
+        cyc_note = ""
+        if lc.get("cycles"):
+            w = lc.get("worst") or {}
+            state = "一致" if lc.get("ok") else "不一致"
+            pruned = lc.get("pruned") or {}
+            cyc_note = (f" 窗口图有 {lc['cycles']} 个三角环，最差一圈尺度 "
+                        f"{w.get('scale_pct')}% / 旋转 {w.get('rot_deg')}° / 平移 "
+                        f"{w.get('trans_pct')}%，{state}")
+            if pruned.get("edge"):
+                cyc_note += f"，已剪掉边 {pruned['edge'][0]}↔{pruned['edge'][1]}"
+            cyc_note += "。"
         chunk_html = f"""
 <h2>分块图</h2>
 <p class="note">窗口 {d['chunked'].get('chunks_used')}/{d['chunked'].get('chunks')} 存活，
 全局一致性迭代 {d['chunked'].get('graph_iterations')} 轮，最差边残差
 {d['chunked'].get('max_edge_resid_frac', 0) * 100:.1f}%。其中 {loop_edges} 条是跨窗口回环边
-（用 PnP 把互不重叠的窗口钉在一起，没有共享帧也能成边）。</p>
+（用 PnP 把互不重叠的窗口钉在一起，没有共享帧也能成边）。{cyc_note}</p>
 <table><tr><th>边</th><th>约束类型</th><th>帧数</th><th>残差（场景单位）</th><th>占场景跨度</th></tr>
 {''.join(chunk_rows)}</table>"""
 

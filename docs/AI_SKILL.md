@@ -62,6 +62,16 @@ pb_reconstruct(job, chunk=30, chunk_overlap=0, loop=True)
 
 两个窗口拍到同一间屋子、却没有一帧共享时，只有跨窗口回环边能把它们连起来：至少 2 帧被 PnP 钉住才有尺度，单帧会被拒绝（`loopgraph.estimate_edge` 返回 `None`，不产生假边）。预期结果：`cross_edges ≥ 1`、`bridged_frames` 接近一个窗口的帧数、`registered` 从 30/60 变成 60/60。如果 `cross_edges` 还是 0，多半是回环候选没配对——降 `--loop-min-gap` 或补拍。
 
+### F. 三块以上：环上闭合有没有过
+
+```
+pb_qa(job)     # 看 loop_cycle 这一项
+```
+
+`engine.json` 的 `chunked.loop_cycle` 给出 `cycles`（三角环个数）、`worst`（最差一圈的 scale_pct / rot_deg / trans_pct）、`pruned`（是否剪过边）。门禁口径：尺度 ≤ 3%、旋转 ≤ 2°、平移 ≤ 4%；窗口少于 3 个或图上没有三角环时记 `n/a`。
+
+回答用户时注意两点：环过不代表每条边都好（弱边可能被另外两条拉正）；环不过时"剪掉的那条边"是排序得到的**最佳猜测**，不是判决——纯尺度偏差在三角环上对称，几何无法唯一指认。
+
 ## 2. 参数决策表
 
 | 现象 | 先看什么 | 怎么改 |

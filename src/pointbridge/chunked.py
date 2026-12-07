@@ -252,6 +252,27 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
     if loop_edges:
         log(f"chunked graph: +{len(loop_edges)} cross-window loop edges")
 
+    # ---------------- 环上闭合：每条边单独看都可能合格，绕一圈不回来才是问题
+    # 三块以上时，窗口之间的边组成三角环。每条边都是独立估的，绕着环走一圈必须
+    # 回到原点：尺度回到 1、旋转回到单位阵、平移回到 0。回不到就说明其中一条是
+    # 坏的——用"去掉它、靠另外两条走"的对照指认出来，砍掉它再继续。
+    cyc = loopgraph.cycle_check(edges)
+    cycle_pruned = None
+    if cyc["ok"] is False and cyc.get("prune"):
+        pr = tuple(int(v) for v in cyc["prune"])
+        w = cyc["worst"] or {}
+        log(f"  loop cycle {w.get('a')}-{w.get('b')}-{w.get('c')}: scale {w.get('scale_pct')}%, "
+            f"rot {w.get('rot_deg')} deg, trans {w.get('trans_pct')}% -> "
+            f"dropping edge {pr[0]}<->{pr[1]}", level="warn")
+        edges = [e for e in edges if (int(e["a"]), int(e["b"])) != pr]
+        loop_edges = [e for e in edges if e.get("type") == "loop"]
+        cycle_pruned = {"edge": list(pr), "note": "removed after a failed cycle check"}
+        cyc = loopgraph.cycle_check(edges)
+    elif cyc["cycles"]:
+        w = cyc["worst"]
+        log(f"  loop cycle {w['a']}-{w['b']}-{w['c']}: scale {w['scale_pct']}%, "
+            f"rot {w['rot_deg']} deg, trans {w['trans_pct']}% (consistent)")
+
     # ---------------- 初始放置：第 0 块定义世界系，沿生成树传播
     adj: dict[int, list[dict]] = {i: [] for i in range(len(ok))}
     for e in edges:
@@ -446,6 +467,10 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
           "chunk_edges": edge_rows, "graph_iterations": int(iters),
           "max_edge_resid_frac": round(float(max((r["rel"] for r in edge_rows), default=0.0)), 4),
           "align_residuals": [round(float(r["rel"]), 4) for r in edge_rows]}
+    if cyc["cycles"] or cycle_pruned:
+        st["loop_cycle"] = {"cycles": cyc["cycles"], "ok": cyc["ok"],
+                            "worst": cyc["worst"], "pruned": cycle_pruned,
+                            "rows": cyc["rows"]}
     if loop_stats:
         st["loop"] = loop_stats
     log(f"chunked result: {len(P)} points / {len(all_cams)} cameras from "
