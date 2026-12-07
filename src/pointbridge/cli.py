@@ -196,7 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("mcp", help="run MCP server on stdio")
 
     # info
-    sub.add_parser("info", help="capabilities, conventions, version")
+    sp = sub.add_parser("info", help="capabilities, conventions, version")
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     return p
 
 
