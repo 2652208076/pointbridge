@@ -59,7 +59,8 @@ def _box_quads(cx, cy, cz, sx, sy, sz):
 def make_scene_video(out: str | Path, *, width: int = 960, height: int = 540,
                      n_frames: int = 60, fps: int = 30, fov_h: float = 65.0,
                      cam_height: float = 1.45, room: float = 9.0, seed: int = 7,
-                     ground_truth: str | Path | None = None, progress: bool = True) -> dict:
+                     ground_truth: str | Path | None = None, progress: bool = True,
+                     ang_span_deg: float = 250.0) -> dict:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -89,7 +90,7 @@ def make_scene_video(out: str | Path, *, width: int = 960, height: int = 540,
     center_world = np.array([room / 2, room / 2, 1.0])
     trajectory = []
     for f in range(n_frames):
-        ang = np.radians(20 + 250 * f / max(n_frames - 1, 1))
+        ang = np.radians(20 + ang_span_deg * f / max(n_frames - 1, 1))
         r = 3.9 + 0.25 * np.sin(ang * 2)
         C = np.array([center_world[0] + r * np.cos(ang),
                       center_world[1] + r * np.sin(ang),

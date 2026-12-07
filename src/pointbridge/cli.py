@@ -100,6 +100,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--chunk", type=int, default=0,
                     help="split long videos into overlapping windows of N keyframes (0 = off)")
     sp.add_argument("--chunk-overlap", type=int, default=18)
+    sp.add_argument("--no-loop", action="store_true",
+                    help="skip loop closure (no revisit detection, no extra COLMAP pairs)")
+    sp.add_argument("--loop-min-gap", type=int, default=12,
+                    help="ignore frame pairs closer than N in time when looking for revisits")
     sp.add_argument("--cluster-eps", type=float, default=0.22)
     sp.add_argument("--title")
     sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto",
@@ -127,6 +131,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto")
     sp.add_argument("--chunk", type=int, default=0)
     sp.add_argument("--chunk-overlap", type=int, default=18)
+    sp.add_argument("--no-loop", action="store_true")
+    sp.add_argument("--loop-min-gap", type=int, default=12)
     sp.add_argument("--no-clean", action="store_true")
     sp.add_argument("--clean-envelope", type=float, default=2.2)
     sp.add_argument("--clean-sigma", type=float, default=3.0)
@@ -167,6 +173,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("report", help="one-page acceptance report (HTML)")
     add_job_args(sp)
     sp.add_argument("--title")
+
+    # loop
+    sp = sub.add_parser("loop", help="loop-closure audit on an existing reconstruction")
+    add_job_args(sp)
+    sp.add_argument("--min-gap", type=int, default=12,
+                    help="ignore frame pairs closer than N in time")
+    sp.add_argument("--min-sim", type=float, default=0.45)
+    sp.add_argument("--top", type=int, default=10)
 
     # status
     sp = sub.add_parser("status", help="manifest / stage state")
@@ -238,7 +252,8 @@ def main(argv: list[str] | None = None) -> int:
                              voxel=args.voxel, densify=not args.no_densify,
                              chunk=args.chunk, chunk_overlap=args.chunk_overlap,
                              cluster_eps=args.cluster_eps, title=args.title,
-                             engine=args.engine)
+                             engine=args.engine, loop_closure=not args.no_loop,
+                             loop_min_gap=args.loop_min_gap)
             _out(s, js, _fmt_run(s))
             return 0
 
@@ -254,7 +269,9 @@ def main(argv: list[str] | None = None) -> int:
                                       densify=not args.no_densify, max_points=args.max_points,
                                       engine=args.engine, chunk=args.chunk,
                                       chunk_overlap=args.chunk_overlap,
-                                      dense_features=args.dense_features)
+                                      dense_features=args.dense_features,
+                                      loop_closure=not args.no_loop,
+                                      loop_min_gap=args.loop_min_gap)
             _out(r, js, f"points {r['points']}  cameras {r['cameras']}  "
                         f"median reproj {r['median_reproj_px']} px  "
                         f"registered {r['registered_ratio'] * 100:.0f}%")
@@ -310,6 +327,22 @@ def main(argv: list[str] | None = None) -> int:
             r = pipeline.generate_report(args.job, title=args.title)
             _out(r, js, f"report {r['report']}\nverdict {r['verdict']}  "
                         f"({r['failed_checks']} gate(s) missed, {r['checks']} checks)")
+            return 0
+
+        if args.cmd == "loop":
+            r = pipeline.loop_audit(args.job, min_gap=args.min_gap, min_sim=args.min_sim,
+                                    top_n=args.top)
+            txt = (f"candidates {r['candidates']}  verified {r['verified']}  "
+                   f"used at reconstruct {r['constraints_used_at_reconstruct']}\n")
+            if r["verified"]:
+                txt += (f"closure median {r['closure']['median_px']} px  "
+                        f"p90 {r['closure']['p90_px']} px  "
+                        f"worst {r['closure']['max_px']} px over {r['closure']['scored']} pairs")
+            else:
+                txt += "no verified revisit: single-pass footage, nothing to close"
+            for p in r["pairs"]:
+                txt += f"\n  frames {p['i']:>3} -> {p['j']:>3}  sim {p['sim']}  inliers {p['inliers']}"
+            _out(r, js, txt)
             return 0
 
         if args.cmd == "status":

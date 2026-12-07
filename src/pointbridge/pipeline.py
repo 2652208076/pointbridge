@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from . import calibrate as calib_mod
-from . import chunked, clean, dense, report
+from . import chunked, clean, dense, loop, report
 from . import export as exp
 from . import cloud, engine_colmap, slam, viewer, videoio, world
 from .cloud import core_bounds
@@ -131,7 +131,8 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                 engine: str = "auto", min_parallax_deg: float = 1.0,
                 max_point_error_px: float = 3.0, chunk: int = 0, chunk_overlap: int = 18,
                 dense_features: int = 6000, clean_cloud: bool = True,
-                clean_envelope: float = 2.2, clean_sigma: float = 3.0) -> dict:
+                clean_envelope: float = 2.2, clean_sigma: float = 3.0,
+                loop_closure: bool = True, loop_min_gap: int = 12) -> dict:
     job = Path(job).expanduser().resolve()
     _require(job, "ingest")
     meta = jload(job / "stage1_ingest.json")
@@ -146,7 +147,9 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                 "densify": densify, "max_points": max_points,
                                 "engine": eng, "engine_requested": engine,
                                 "chunk": chunk if use_chunk else 0,
-                                "chunk_overlap": chunk_overlap})
+                                "chunk_overlap": chunk_overlap,
+                                "loop_closure": bool(loop_closure),
+                                "loop_min_gap": int(loop_min_gap)})
 
     if use_chunk:
         # 每块单独一个 COLMAP 工作目录，避免互相覆盖数据库
@@ -155,10 +158,25 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
         def piece(sub_frames, frames_dir, Kx, **kw):
             counter["k"] += 1
             sub = job / "colmap" / f"chunk{counter['k']:02d}"
+            lp, lstat = None, None
+            if loop_closure:
+                # 块内只做顺序匹配，"绕回来"的帧对（例如掉头回看起点）永远配不上，
+                # 补一轮远邻检索 + 几何验证，把验过的对子交给 COLMAP 一起优化
+                res = loop.detect(sub_frames, frames_dir, min_gap=loop_min_gap)
+                lstat = {"candidates": res["candidates"], "verified": res["verified"],
+                         "pairs": [{"i": p["i"], "j": p["j"], "inliers": p["inliers"],
+                                    "sim": p["sim"], "pts_a": p["pts_a"], "pts_b": p["pts_b"]}
+                                   for p in res["pairs"]]}
+                if res["pairs"]:
+                    lp = [(sub_frames[p["i"]]["file"], sub_frames[p["j"]]["file"])
+                          for p in res["pairs"]]
             # 分块内强制顺序匹配：块内帧是时间连续的，穷举配对 O(n^2) 在
             # 60 帧以上的块里会拖到分钟级，而顺序匹配的 12 帧重叠已经足够
-            return engine_colmap.reconstruct(sub_frames, frames_dir, Kx, sub,
-                                             exhaustive=False)
+            out = engine_colmap.reconstruct(sub_frames, frames_dir, Kx, sub,
+                                            exhaustive=False, loop_pairs=lp)
+            if lstat:
+                out["stats"]["loop"] = lstat
+            return out
 
         engine_fn = piece if eng == "colmap" else None
         if eng == "colmap" and not engine_colmap.available():
@@ -255,7 +273,7 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                            "chunked": {k: st[k] for k in
                                                        ("chunks", "chunks_used", "chunk_edges",
                                                         "graph_iterations", "max_edge_resid_frac",
-                                                        "points_merged_raw")
+                                                        "points_merged_raw", "loop")
                                                        if k in st} or None})
     _finish(job, "reconstruct", t, {"points": int(len(P)), "cameras": st["registered"],
                                     "engine": eng})
@@ -426,6 +444,7 @@ DEFAULT_GATES = {
     "min_density_ppm2": 150,
     "max_frame_p90_px": 6.0,
     "max_chunk_edge_resid_frac": 0.08,
+    "max_loop_closure_px": 6.0,
 }
 
 
@@ -502,6 +521,18 @@ def qa_report(job: str | Path, *, stats: dict | None = None, gates: dict | None 
         add("chunk_edge_resid", f"{worst * 100:.1f}%", worst <= G["max_chunk_edge_resid_frac"],
             f"worst overlap residual across the chunk graph (gate <= "
             f"{G['max_chunk_edge_resid_frac'] * 100:.0f}% of scene extent)")
+        # 回环验收：没有回环的直线视频不判失败，但一旦认到回环就必须闭得上。
+        # 门禁看中位数（个别对子是弱匹配，不该把整份交付判死），最差值留在报告里
+        lp = ch.get("loop") or {}
+        if lp.get("verified"):
+            med = lp.get("median_px")
+            add("loop_closure_px", f"{med} px" if med is not None else "-",
+                med is not None and float(med) <= G["max_loop_closure_px"],
+                f"median epipolar residual over {int(lp.get('verified', 0))} verified loop pairs "
+                f"(gate <= {G['max_loop_closure_px']} px; worst {lp.get('max_px')} px)")
+        elif ch.get("chunks"):
+            add("loop_closure_px", "n/a", True,
+                "no verified loop pair: single-pass footage, nothing to close")
     n_bad = sum(1 for c in checks if not c["ok"])
     verdict = "pass" if n_bad == 0 else ("warn" if n_bad <= 2 else "fail")
     qa = {"verdict": verdict, "failed_checks": n_bad, "checks": checks,
@@ -536,6 +567,37 @@ def generate_report(job: str | Path, *, title: str | None = None) -> dict:
     return report.write(job, title=title)
 
 
+def loop_audit(job: str | Path, *, min_gap: int = 12, min_sim: float = 0.45,
+               top_n: int = 10) -> dict:
+    """在已有重建上做一次回环审计，不重跑几何。
+
+    分块作业的回环约束是"块内"的：跨窗口的重访只能靠重叠帧传过去。这个审计
+    扫全序列，能看出哪些重访被用上了、哪些还悬着，以及当前坐标系下这些帧对
+    的极线残差——DRIFT 就在这个数里。
+    """
+    job = Path(job).expanduser().resolve()
+    _require(job, "reconstruct")
+    frames = jload(job / "stage1_ingest.json")["frames"]
+    cams = jload(job / "sparse" / "cameras.json")["cameras"]
+    K = np.asarray(jload(job / "sparse" / "intrinsics.json")["K"], float)
+    det = loop.detect(frames, job / "frames", min_gap=min_gap, min_sim=min_sim)
+    css = loop.closure_stats(cams, det["pairs"], K) if det["pairs"] else None
+    eng = jload(job / "sparse" / "engine.json") if (job / "sparse" / "engine.json").exists() else {}
+    used = ((eng.get("chunked") or {}).get("loop") or {})
+    rows = sorted((p for p in det["pairs"]), key=lambda p: -p["inliers"])[:top_n]
+    out = {"job": str(job), "frames": len(frames),
+           "candidates": det["candidates"], "verified": det["verified"],
+           "registered_frames": len(cams),
+           "constraints_used_at_reconstruct": int(used.get("verified", 0)),
+           "closure": {k: (css or {}).get(k) for k in ("scored", "median_px", "p90_px", "max_px")},
+           "pairs": [{"i": p["i"], "j": p["j"], "sim": p["sim"], "inliers": p["inliers"]}
+                     for p in rows]}
+    jdump(job / "report" / "loop_audit.json", out)
+    log(f"loop audit: {det['verified']} verified pairs, closure "
+        f"{out['closure']['median_px']} px median")
+    return out
+
+
 # ------------------------------------------------------------------ one-shot
 def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
         max_frames: int = 100, proc_max_dim: int = 960, fov_h: float = 65.0,
@@ -546,7 +608,8 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
         chunk_overlap: int = 18, ref_distance: float | None = None,
         ref_points: list[float] | None = None, clean_cloud: bool = True,
         clean_envelope: float = 2.2, clean_sigma: float = 3.0,
-        dense_features: int = 6000) -> dict:
+        dense_features: int = 6000, loop_closure: bool = True,
+        loop_min_gap: int = 12) -> dict:
     video = Path(video).expanduser().resolve()
     job = Path(job).expanduser().resolve() if job else default_job_dir(video)
     job.mkdir(parents=True, exist_ok=True)
@@ -556,7 +619,8 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
     recon = reconstruct(job, nfeatures=nfeatures, window=window, densify=densify,
                         engine=engine, chunk=chunk, chunk_overlap=chunk_overlap,
                         clean_cloud=clean_cloud, clean_envelope=clean_envelope,
-                        clean_sigma=clean_sigma, dense_features=dense_features)
+                        clean_sigma=clean_sigma, dense_features=dense_features,
+                        loop_closure=loop_closure, loop_min_gap=loop_min_gap)
     cal = calibrate(job, cam_height=cam_height, scale=scale, up_axis=up_axis,
                     ref_distance=ref_distance, ref_points=ref_points)
     wor = world_model(job, voxel=voxel, cluster_eps=cluster_eps)

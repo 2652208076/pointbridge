@@ -45,7 +45,8 @@ def _fd1_to_stderr():
 
 def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, workdir: Path, *,
                 max_features: int = 8000, exhaustive: bool | None = None,
-                refine_intrinsics: bool = False, reuse: bool = True) -> dict:
+                refine_intrinsics: bool = False, reuse: bool = True,
+                loop_pairs: list[tuple[str, str]] | None = None) -> dict:
     import pycolmap
 
     workdir = Path(workdir)
@@ -105,6 +106,17 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, workdir: Pa
             seq.loop_detection = False
             pycolmap.match_sequential(str(db), pairing_options=seq,
                                       matching_options=pair_opts)
+        # 回环对：顺序匹配看不到"绕回来"的帧对，这里补进数据库再做一次验证。
+        # 配完之后这些对子会参与三角化和 bundle adjustment，是轨迹能闭上的关键
+        if loop_pairs:
+            match_list = workdir / "loop_pairs.txt"
+            match_list.write_text("\n".join(f"{a} {b}" for a, b in loop_pairs) + "\n",
+                                  encoding="utf-8")
+            imp = pycolmap.ImportedPairingOptions()
+            imp.match_list_path = str(match_list)
+            log(f"colmap: matching {len(loop_pairs)} loop pairs from {match_list.name}")
+            pycolmap.match_image_pairs(str(db), matching_options=pair_opts,
+                                       pairing_options=imp)
         recs = pycolmap.incremental_mapping(str(db), str(frames_dir), str(model_dir), mapper)
 
     if not recs:

@@ -23,14 +23,14 @@
 | 机器人/AGV 工程师 | 可通行区域、障碍物位置 | 占据栅格 + 净空查询 `q_clearance` |
 | 数字孪生 / 施工核对 | 房间尺寸、地面轮廓、偏差 | 米制包围盒、地面多边形 GeoJSON、QA 报告 |
 | 游戏 / 仿真场景搭建 | 直接能用的网格与点云 | PLY / OBJ / GLB + 单文件查看器 |
-| AI Agent 开发者 | 能被模型逐步调用的原子能力 | 11 个 MCP 工具 + 等价 CLI |
+| AI Agent 开发者 | 能被模型逐步调用的原子能力 | 14 个 MCP 工具 + 等价 CLI |
 
 ## 4. 五阶段设计
 
 | 阶段 | 模块 | 输出 | 失败时怎么办 |
 |---|---|---|---|
 | ingest | `videoio.py` | 关键帧、清晰度/位移打分、内参、丢弃原因 | 帧太少→降低 fps 或放宽运动阈值 |
-| reconstruct | `slam.py` / `engine_colmap.py` | 相机位姿、稀疏点云、重投影误差、轨迹 | COLMAP 失败自动降级到 native |
+| reconstruct | `slam.py` / `engine_colmap.py` / `chunked.py` / `loop.py` / `dense.py` / `clean.py` | 相机位姿、稀疏点云、重投影误差、轨迹、回环约束与闭合残差 | COLMAP 失败自动降级到 native；无回环时门禁记 n/a |
 | calibrate | `calibrate.py` | 重力、地面、原点、尺度、世界变换 | 地面不可验证→单位退回 scene-unit 并告警 |
 | world_model | `world.py` | 占据栅格、地面轮廓、对象簇、轨迹 | 对象过碎→调 `--cluster-eps` |
 | export | `export.py` / `viewer.py` | PLY/OBJ/GLB/GeoJSON/CSV、HTML、QA | 网格失败→仍保留点云交付 |

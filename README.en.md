@@ -70,6 +70,35 @@ Chunks are not just chained: any two sharing >=4 registered frames form a graph 
 
 120-frame benchmark: 4/4 windows aligned (edge residuals 0.1% / 0.1% / 0.3% of scene extent), 120/120 cameras, 0.49 px median reprojection, 0.0117 m trajectory ATE.
 
+## Loop closure: coming back has to be provable
+
+Sequential matching only pairs frames adjacent in time. Walking a lap around a table, or turning back at the end of a corridor, produces frame pairs that are far apart in time but nearly identical in view — sequential matching never pairs them, so the strongest closing constraint is missing from the pose graph.
+
+`--loop` (on by default) adds three steps per window:
+
+1. coarse global descriptors (32x24 grayscale thumbnails, mean-subtracted, unit norm) rank far-apart candidates by cosine similarity; anything closer than `--loop-min-gap` (default 12 frames) is excluded;
+2. the threshold is not absolute: it is the median similarity to the +/-1/+/-2 temporal neighbours, lowered slightly. Slow walking still overlaps ~70% after 12 frames, and that steady overlap must not masquerade as a revisit;
+3. candidates go through ORB + Hamming ratio + fundamental-matrix RANSAC; survivors are written into COLMAP's match list and take part in triangulation and bundle adjustment.
+
+Acceptance is an epipolar residual: rebuild the epipolar geometry these two poses imply and measure how far the matched points sit from it. Self-consistent poses give feature-noise numbers; drift gives tens of pixels. Gate: `loop_closure_px <= 6`; single-pass footage with no revisit reports `n/a` and is not failed for that.
+
+Synthetic closed-loop benchmark (60 frames, two laps of 30 frames, the same spot reappears after 30 frames), A/B with the loop pairs as the only variable:
+
+| metric | sequential only | + loop pairs |
+|---|---|---|
+| registered frames | 60/60 | 60/60 |
+| median reprojection | 0.42 px | 0.48 px |
+| triangulated points | 27,539 | 30,181 |
+| ATE (RMSE) | 0.0090 m | **0.0043 m** |
+| ATE (max) | 0.0473 m | **0.0144 m** |
+| worst closure error | 0.049 m | **0.014 m** |
+
+49.1 m of trajectory over two laps: loop closure cuts the worst closure error from 4.9 cm to 1.4 cm and triangulates 2,642 additional points. Reproduce with `python scripts/bench_loop.py --job <job> --gt gt.json`.
+
+The same clip through the chunked pipeline (`--chunk 45 --chunk-overlap 15`): ATE RMSE 0.0109 -> 0.0056 m, worst ATE 0.0337 -> 0.0211 m, chunk edge residual 0.11% -> 0.06%; both arms miss the same two gates (point density, ground rms), so loop closure only moved pose consistency and nothing else.
+
+Audit without rebuilding: `pbridge loop <job>` scans the whole sequence (including revisits across windows) and reports candidates, verified pairs, median/worst epipolar residual, and how many constraints were actually used at reconstruction time. MCP tool: `pb_loop`.
+
 ## Calibration: only claims what it measures
 
 - **Gravity** — average of all camera up vectors.
@@ -90,7 +119,7 @@ World frame: X right, Y forward, Z up, origin on the ground under the trajectory
 {"mcpServers": {"pointbridge": {"command": "pbridge", "args": ["mcp"]}}}
 ```
 
-13 tools: `pb_run`, `pb_ingest`, `pb_reconstruct`, `pb_calibrate`, `pb_world_model`, `pb_export`, `pb_qa`, `pb_report`, `pb_status`, `pb_query`, `pb_list_jobs`, `pb_demo`, `pb_bench`. `initialize` returns the workflow instructions; `tools/call` errors come back as `isError` text; all logging goes to stderr so stdout stays a clean JSON-RPC channel.
+14 tools: `pb_run`, `pb_ingest`, `pb_reconstruct`, `pb_calibrate`, `pb_world_model`, `pb_export`, `pb_qa`, `pb_report`, `pb_loop`, `pb_status`, `pb_query`, `pb_list_jobs`, `pb_demo`, `pb_bench`. `initialize` returns the workflow instructions; `tools/call` errors come back as `isError` text; all logging goes to stderr so stdout stays a clean JSON-RPC channel.
 
 ## Known limits
 

@@ -158,6 +158,27 @@ def render_html(d: dict) -> str:
 <table><tr><th>边</th><th>共享帧</th><th>残差（场景单位）</th><th>占场景跨度</th></tr>
 {''.join(chunk_rows)}</table>"""
 
+    loop_html = ""
+    lp = d["chunked"].get("loop") or {}
+    if lp.get("verified"):
+        pr = "".join(
+            f"<tr><td class='num'>{_esc(p.get('i'))} &rarr; {_esc(p.get('j'))}</td>"
+            f"<td class='num'>{_esc(p.get('inliers'))}</td>"
+            f"<td class='num'>{_esc(p.get('px'))}</td></tr>"
+            for p in (lp.get("per_pair") or [])[:12] if p.get("px") is not None)
+        loop_html = f"""
+<h2>回环闭合</h2>
+<p class="note">块内顺序匹配看不到"绕回来"的帧对，这里补了一轮远邻检索 + 几何验证：
+{lp.get('candidates', 0)} 个候选里 {lp.get('verified')} 对通过基础矩阵 RANSAC，
+{lp.get('scored', 0)} 对的极线残差可算，中位 {lp.get('median_px')} px，最差 {lp.get('max_px')} px。
+残差就是"闭没闭合"的像素级证据。</p>
+<table><tr><th>帧对</th><th>内点</th><th>极线残差 (px)</th></tr>{pr}</table>"""
+    elif d["chunked"].get("chunks"):
+        loop_html = """
+<h2>回环闭合</h2>
+<p class="note">本段视频是单向拍摄，没有"回到原地"的帧对，因此没有回环约束可加，
+门禁记为 n/a（不因为"没回环"判失败）。</p>"""
+
     worst_html = ""
     if d["worst_frames"]:
         wr = "".join(
@@ -211,6 +232,7 @@ def render_html(d: dict) -> str:
 <h2>门禁检查（未通过 {_esc(d['failed'] if d['failed'] is not None else '-')} 项）</h2>
 <table><tr><th>检查项</th><th>数值</th><th>结果</th><th>说明</th></tr>{''.join(rows)}</table>
 {chunk_html}
+{loop_html}
 {worst_html}
 {st_html}
 {files_html}

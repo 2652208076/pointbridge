@@ -25,6 +25,8 @@ INSTRUCTIONS = (
     "pb_status between steps.\n"
     "Units are scene-units unless pb_calibrate receives cam_height (metres) or scale. "
     "Object labels are geometric heuristics, not semantic recognition. "
+    "Loop closure is on by default for chunked runs; pb_loop audits revisits and their "
+    "epipolar residual without rebuilding. "
     "Re-running an early stage marks later stages stale - check status before trusting files."
 )
 
@@ -140,6 +142,20 @@ TOOLS = [
                        "worst frames by p90 reprojection, and the list of delivered files.",
         "inputSchema": {"type": "object",
                         "properties": {"job": {"type": "string"}, "title": {"type": "string"}},
+                        "required": ["job"]},
+    },
+    {
+        "name": "pb_loop",
+        "description": "Loop-closure audit on a finished reconstruction: scans the whole sequence for "
+                       "appearance-similar frames far apart in time, verifies them with ORB + fundamental "
+                       "matrix RANSAC, and reports the epipolar residual for each pair. Low residual = "
+                       "the trajectory closes; large residual = drift between the two visits.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"},
+                                       "min_gap": {"type": "integer",
+                                                   "description": "ignore pairs closer than N frames in time (default 12)"},
+                                       "min_sim": {"type": "number"},
+                                       "top_n": {"type": "integer"}},
                         "required": ["job"]},
     },
     {
@@ -274,6 +290,9 @@ DISPATCH = {
         max_view_points=a.get("max_view_points", 120_000), las=a.get("las", True)),
     "pb_qa": lambda a: pipeline.qa_report(a["job"], gates=a.get("gates")),
     "pb_report": lambda a: pipeline.generate_report(a["job"], title=a.get("title")),
+    "pb_loop": lambda a: pipeline.loop_audit(a["job"], min_gap=a.get("min_gap", 12),
+                                             min_sim=a.get("min_sim", 0.45),
+                                             top_n=a.get("top_n", 10)),
     "pb_status": lambda a: pipeline.status(a["job"]),
     "pb_query": _query,
     "pb_list_jobs": _jobs,

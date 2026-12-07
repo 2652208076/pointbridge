@@ -65,6 +65,7 @@ job/
 | `pbridge export <job>` | 只做导出（PLY/OBJ/GLB/LAS/GeoJSON）+ 查看器 + QA |
 | `pbridge qa <job> --strict` | 只跑质量门禁，不合规退出码 2 |
 | `pbridge report <job>` | 生成单页验收报告 `report/report.html` |
+| `pbridge loop <job>` | 回环审计：扫全序列找重访帧对，量极线残差（不重跑几何） |
 | `pbridge status <job>` | 阶段状态、耗时、是否 stale |
 | `pbridge query <job> --action summary\|objects\|height\|clearance\|path` | 查询世界模型 |
 | `pbridge bench <job> --gt gt.json` | 与真值比 ATE |
@@ -91,6 +92,35 @@ pbridge run scan.mp4 job/scan --engine colmap --chunk 45 --chunk-overlap 15
 块不是简单串链：任意两块只要共享 ≥4 个注册帧就形成一条边，生成树给初值后每块对着**所有**邻居重解相似位姿（Gauss-Seidel，8 轮），误差摊到整张图上而不是逐层累加；每条边单独验收残差，超 8% 的块整块剔除。
 
 120 帧合成基准实测：4 窗全部对齐（边残差 0.1%/0.1%/0.3% 占场景跨度）、120/120 相机、中位重投影 0.49 px、轨迹 ATE 0.0117 m。
+
+## 回环闭合：绕回来这件事要能验证
+
+顺序匹配只看时间相邻的帧。绕桌一圈回到起点、走廊尽头掉头回看，这类帧对在时间上隔得远、几何上几乎重合，顺序匹配永远配不上——位姿图里少掉的正是最强的那条闭合约束。
+
+`--loop`（默认开）在每个块里补三步：
+
+1. 缩略灰度描述子（32×24，去均值单位化）按余弦相似度找远邻候选，时间间隔小于 `--loop-min-gap`（默认 12 帧）的直接排除；
+2. 阈值不是绝对值，而是"该帧与 ±1/±2 邻帧相似度的中位数"再压低一点——慢速行走时隔 12 帧仍然重叠七成，这类"稳定重叠"不能被冒充成"回到原地"；
+3. 候选过一遍 ORB + 汉明比率 + 基础矩阵 RANSAC，只有内点够多的才算回环；验过的对子写进 COLMAP 的 match_list，参与三角化和 bundle adjustment。
+
+验收用极线残差：用重建出的位姿反推这对帧应有的极线几何，量匹配点偏离极线多远。位姿自洽时是特征噪声量级，漂了就是几十像素。门禁 `loop_closure_px ≤ 6`；单向拍摄没有回环时记为 `n/a`，不因为"没回环"判失败。
+
+合成闭环基准（60 帧、两圈、每圈 30 帧，同一点在 30 帧后重现）A/B 实测，唯一变量是有没有回环对：
+
+| 指标 | 仅顺序匹配 | + 回环对 |
+|---|---|---|
+| 注册帧 | 60/60 | 60/60 |
+| 中位重投影 | 0.42 px | 0.48 px |
+| 三角化点数 | 27,539 | 30,181 |
+| ATE(RMSE) | 0.0090 m | **0.0043 m** |
+| ATE(最大) | 0.0473 m | **0.0144 m** |
+| 闭合误差(最差) | 0.049 m | **0.014 m** |
+
+轨迹 49.1 m 跑两圈，回环把最难看的闭合误差从 4.9 cm 压到 1.4 cm，同时多三角化 2,642 个点。复现：`python scripts/bench_loop.py --job <job> --gt gt.json`。
+
+同一段视频走分块全链路（`--chunk 45 --chunk-overlap 15`）时，开/关回环的差别是：ATE RMSE 0.0109 → 0.0056 m、最大误差 0.0337 → 0.0211 m、块间边残差 0.11% → 0.06%，两路门禁都只卡同样的两项（点密度、地面 rms），说明回环只动位姿一致性、没有动别的。
+
+审计命令：`pbridge loop <job>` 扫全序列（包括跨窗口的重访）给出候选数、验过数、中位/最差极线残差，并区分"重建时真正用上了几条约束"。MCP 里对应 `pb_loop`。
 
 ## 标定的诚实性
 
@@ -123,7 +153,7 @@ PointBridge 只报告它真的测到的东西：
 }
 ```
 
-13 个工具：`pb_run`、`pb_ingest`、`pb_reconstruct`、`pb_calibrate`、`pb_world_model`、`pb_export`、`pb_qa`、`pb_report`、`pb_status`、`pb_query`、`pb_list_jobs`、`pb_demo`、`pb_bench`。`initialize` 会返回一段工作流说明，模型按"先 run 或分阶段 → 用 status 看 stale → 用 query 取数"的顺序自己走。
+14 个工具：`pb_run`、`pb_ingest`、`pb_reconstruct`、`pb_calibrate`、`pb_world_model`、`pb_export`、`pb_qa`、`pb_report`、`pb_loop`、`pb_status`、`pb_query`、`pb_list_jobs`、`pb_demo`、`pb_bench`。`initialize` 会返回一段工作流说明，模型按"先 run 或分阶段 → 用 status 看 stale → 用 query 取数"的顺序自己走。
 
 设计上刻意让 MCP 与 CLI 共用同一套 `pipeline` 函数：**模型能做的和你能做的完全一样**，不存在"MCP 隐藏了某些能力"。
 

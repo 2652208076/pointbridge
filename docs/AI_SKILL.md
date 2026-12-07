@@ -44,6 +44,14 @@ pb_query(job, action="path")
 
 `clearance` 返回两点间直线上的最小净空，用来判断"这条缝能不能过"。
 
+### D. 检查"这段视频有没有绕回来"
+
+```
+pb_loop(job, min_gap=12)      # 不重跑几何，只做回环审计
+```
+
+返回 `verified`（验过的重访帧对）、`closure.median_px`（极线残差中位数）、`constraints_used_at_reconstruct`（重建时真正用上的条数）。残差小说明两次访问在同一坐标系里说得通；残差大说明有漂移，重跑 `pb_reconstruct(loop=True)` 会把验过的对子送进 COLMAP 一起优化。
+
 ## 2. 参数决策表
 
 | 现象 | 先看什么 | 怎么改 |
@@ -56,6 +64,8 @@ pb_query(job, action="path")
 | `floor_area` 明显大于户型 | `world.json.stats.extent_oriented_m` | 提高 `core_trim`；检查点云是否有穿墙点 |
 | 对象数量暴涨 | `objects.json` | 调大 `cluster_eps`（0.22 → 0.35），或调高 `min_object_points` |
 | 网格是空的 | `export` 的 `mesh` 统计 | 占据栅格太稀：减小 `voxel`，或先补点 |
+| `loop_closure_px` 超 6 px | `pbridge loop <job>` 的 `pairs` 与 `closure` | 说明两次访问同一地点时位姿对不上：降低 `--loop-min-gap` 让更多重访进约束，或加 `--loop` 重跑重建 |
+| `loop_closure_px` 是 `n/a` | `engine.json.chunked.loop.candidates` | 真没回环（单向拍摄）属正常，不要当成缺陷报给用户 |
 
 ## 3. 说话方式（避免误导用户）
 

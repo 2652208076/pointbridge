@@ -328,6 +328,39 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
         all_cams = _dedup_cameras(all_cams)
         log(f"chunked merge: {n_before} -> {len(all_cams)} cameras after frame dedup")
     all_cams.sort(key=lambda c: c["frame"])
+
+    # ---------------- 回环：块内补的远邻对子，合并后用全局位姿复算极线残差
+    # 块间只有重叠帧这一条约束，块内"绕回来"的帧对如果没被配对上，整块的轨迹
+    # 就会带着漂移进入合并——先把每块验过的回环对收集起来，量一遍残差再说
+    loop_pairs, loop_cand, loop_ver, loop_per_chunk = [], 0, 0, []
+    for k in use:
+        info = (ok[k]["out"].get("stats") or {}).get("loop")
+        if not info:
+            continue
+        loop_cand += int(info.get("candidates", 0))
+        loop_ver += int(info.get("verified", 0))
+        loop_per_chunk.append({"window": ok[k]["win"][0], "verified": int(info.get("verified", 0))})
+        for p in info.get("pairs", []):
+            loop_pairs.append({"i": ok[k]["win"][p["i"]], "j": ok[k]["win"][p["j"]],
+                               "inliers": p.get("inliers"), "sim": p.get("sim"),
+                               "pts_a": p.get("pts_a"), "pts_b": p.get("pts_b")})
+    loop_stats = None
+    if loop_pairs:
+        from . import loop as _loop
+        css = _loop.closure_stats(all_cams, loop_pairs, K)
+        loop_stats = {"candidates": loop_cand, "verified": loop_ver,
+                      "scored": css["scored"], "median_px": css["median_px"],
+                      "p90_px": css["p90_px"], "max_px": css["max_px"],
+                      "per_chunk": loop_per_chunk,
+                      "per_pair": [{k: r[k] for k in ("i", "j", "inliers", "px") if k in r}
+                                   for r in css["per_pair"]]}
+        log(f"loop closure: {loop_ver} verified pairs, "
+            f"median epipolar {css['median_px']} px / p90 {css['p90_px']} px")
+    elif loop_cand:
+        loop_stats = {"candidates": loop_cand, "verified": loop_ver, "scored": 0,
+                      "median_px": None, "max_px": None, "per_chunk": loop_per_chunk,
+                      "per_pair": []}
+
     st = {"engine": f"chunked-{engine}", "registered": len(all_cams),
           "frames": len(frames), "points": int(len(P)),
           "median": float(np.median(E)) if len(E) else 99.0,
@@ -339,6 +372,8 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
           "chunk_edges": edge_rows, "graph_iterations": int(iters),
           "max_edge_resid_frac": round(float(max((r["rel"] for r in edge_rows), default=0.0)), 4),
           "align_residuals": [round(float(r["rel"]), 4) for r in edge_rows]}
+    if loop_stats:
+        st["loop"] = loop_stats
     log(f"chunked result: {len(P)} points / {len(all_cams)} cameras from "
         f"{len(use)}/{len(wins)} windows, median reproj {st['median']:.2f} px, "
         f"worst edge residual {st['max_edge_resid_frac'] * 100:.1f}%")
