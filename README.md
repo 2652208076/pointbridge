@@ -64,6 +64,7 @@ job/
 | `pbridge world <job> --voxel 0.08` | 只做世界模型 |
 | `pbridge export <job>` | 只做导出（PLY/OBJ/GLB/LAS/GeoJSON）+ 查看器 + QA |
 | `pbridge qa <job> --strict` | 只跑质量门禁，不合规退出码 2 |
+| `pbridge report <job>` | 生成单页验收报告 `report/report.html` |
 | `pbridge status <job>` | 阶段状态、耗时、是否 stale |
 | `pbridge query <job> --action summary\|objects\|height\|clearance\|path` | 查询世界模型 |
 | `pbridge bench <job> --gt gt.json` | 与真值比 ATE |
@@ -87,7 +88,9 @@ pbridge run scan.mp4 job/scan --engine colmap --chunk 45 --chunk-overlap 15
 
 每一块独立重建，再按重叠帧的相机朝向解相对旋转、基线长度比解尺度、质心差解平移，块间残差超过 8% 就整块丢弃；合并后体素去重、按帧去重相机、再做一遍离群清理。块模型落盘后会复用，崩了重跑不用重新等。
 
-120 帧合成基准实测：4 窗全部对齐（残差 0.7%/0.3%/1.5%）、120/120 相机、中位重投影 0.49 px、轨迹 ATE 0.0117 m。
+块不是简单串链：任意两块只要共享 ≥4 个注册帧就形成一条边，生成树给初值后每块对着**所有**邻居重解相似位姿（Gauss-Seidel，8 轮），误差摊到整张图上而不是逐层累加；每条边单独验收残差，超 8% 的块整块剔除。
+
+120 帧合成基准实测：4 窗全部对齐（边残差 0.1%/0.1%/0.3% 占场景跨度）、120/120 相机、中位重投影 0.49 px、轨迹 ATE 0.0117 m。
 
 ## 标定的诚实性
 
@@ -120,7 +123,7 @@ PointBridge 只报告它真的测到的东西：
 }
 ```
 
-12 个工具：`pb_run`、`pb_ingest`、`pb_reconstruct`、`pb_calibrate`、`pb_world_model`、`pb_export`、`pb_qa`、`pb_status`、`pb_query`、`pb_list_jobs`、`pb_demo`、`pb_bench`。`initialize` 会返回一段工作流说明，模型按"先 run 或分阶段 → 用 status 看 stale → 用 query 取数"的顺序自己走。
+13 个工具：`pb_run`、`pb_ingest`、`pb_reconstruct`、`pb_calibrate`、`pb_world_model`、`pb_export`、`pb_qa`、`pb_report`、`pb_status`、`pb_query`、`pb_list_jobs`、`pb_demo`、`pb_bench`。`initialize` 会返回一段工作流说明，模型按"先 run 或分阶段 → 用 status 看 stale → 用 query 取数"的顺序自己走。
 
 设计上刻意让 MCP 与 CLI 共用同一套 `pipeline` 函数：**模型能做的和你能做的完全一样**，不存在"MCP 隐藏了某些能力"。
 

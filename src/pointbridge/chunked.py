@@ -101,6 +101,65 @@ def _transform_cameras(cameras: list[dict], R: np.ndarray, s: float, t: np.ndarr
     return out
 
 
+def _edge_transform(common: list[int], cams_a: dict, cams_b: dict):
+    """把块 b 的坐标变换到块 a：X_a = s * (R @ X_b) + t。"""
+    R = _rotation_from_cameras(common, cams_a, cams_b)
+    cen_a = {f: np.asarray(cams_a[f]["center"], float) for f in common}
+    cen_b = {f: np.asarray(cams_b[f]["center"], float) for f in common}
+    s, t = _scale_translation(common, R, cen_a, cen_b)
+    return R, s, t
+
+
+def _compose(prev: dict, R: np.ndarray, s: float, t: np.ndarray) -> dict:
+    """父块位姿 ∘ 块间变换。"""
+    return {"R": prev["R"] @ R,
+            "s": prev["s"] * s,
+            "t": prev["s"] * (prev["R"] @ t) + prev["t"]}
+
+
+def _fit_placement(local: dict[int, np.ndarray], world: dict[int, np.ndarray],
+                   cams_local: dict[int, np.ndarray], cams_world: dict[int, np.ndarray],
+                   seed: dict) -> dict:
+    """给定若干 (局部中心, 世界中心) 与相机朝向，用闭式解更新块的相似位姿。
+
+    中心常常近似共线，纯 Umeyama 会把绕轴旋转算飞，所以旋转从相机朝向取，
+    尺度取两两距离比的中位数，只有平移用均值——和块间单边估计同一套判据，
+    只是这里同时吃进所有邻居的约束。
+    """
+    common = sorted(set(local) & set(world))
+    if len(common) < 4:
+        return seed
+    M = np.mean(np.stack([cams_world[f].T @ cams_local[f] for f in common]), axis=0)
+    u, _, vt = np.linalg.svd(M)
+    R = u @ np.diag([1.0, 1.0, float(np.linalg.det(u @ vt))]) @ vt
+    ratios = []
+    for i in range(len(common)):
+        for j in range(i + 1, len(common)):
+            a, b = common[i], common[j]
+            dw = float(np.linalg.norm(world[a] - world[b]))
+            dl = float(np.linalg.norm(local[a] - local[b]))
+            if dw > 1e-12 and dl > 1e-12:
+                ratios.append(dw / dl)
+    if ratios:
+        s = float(np.median(ratios))
+    else:
+        s = seed["s"]
+    t = np.mean([world[f] for f in common], axis=0) - s * (
+        R @ np.mean([local[f] for f in common], axis=0))
+    return {"R": R, "s": s, "t": t}
+
+
+def _resid_frac(placed_a: dict, placed_b: dict, cams_a: dict, cams_b: dict,
+                common: list[int], diag: float) -> float:
+    """两块对同一批重叠帧给出的世界坐标差，按场景跨度归一化。"""
+    pa = np.array([placed_a["s"] * (placed_a["R"] @ np.asarray(cams_a[f]["center"], float))
+                   + placed_a["t"] for f in common])
+    pb = np.array([placed_b["s"] * (placed_b["R"] @ np.asarray(cams_b[f]["center"], float))
+                   + placed_b["t"] for f in common])
+    resid = float(np.sqrt(np.mean(np.sum((pa - pb) ** 2, 1))))
+    return resid, resid / max(diag, 1e-9)
+
+
 def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
                 chunk: int = 60, overlap: int = 18, engine: str = "native",
                 merge_voxel_frac: float = 0.008, max_align_resid_frac: float = 0.08,
@@ -136,60 +195,108 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
     if not ok:
         raise RuntimeError("every chunk failed to reconstruct")
 
-    # ---------------- 逐块对齐：第 0 块定义世界系，后续块靠重叠帧的相机朝向求解
-    ref = ok[0]
-    ref_cams = ref["out"]["cameras"]
-    placed = [{"chunk": ref, "R": np.eye(3), "s": 1.0, "t": np.zeros(3),
-               "resid": 0.0, "cameras": ref_cams}]
+    # ---------------- 块间图：任意两块只要共享 ≥4 个注册帧就有相对相似变换
+    cams_by = [{c["frame"]: c for c in ch["out"]["cameras"]} for ch in ok]
+    edges = []
+    for a in range(len(ok)):
+        for b in range(a + 1, len(ok)):
+            common = sorted(set(cams_by[a]) & set(cams_by[b]))
+            if len(common) < 4:
+                continue
+            R, s, t = _edge_transform(common, cams_by[a], cams_by[b])
+            edges.append({"a": a, "b": b, "common": common, "R": R, "s": float(s), "t": t})
+    log(f"chunked graph: {len(ok)} windows, {len(edges)} edges with shared frames")
 
-    for prev, cur in zip(placed, ok[1:]):
-        cams = cur["out"]["cameras"]
-        cen_cur = {c["frame"]: np.array(c["center"], float) for c in cams}
-        prev_cen = {c["frame"]: np.array(c["center"], float) for c in prev["cameras"]}
-        cams_cur_by_f = {c["frame"]: c for c in cams}
-        cams_prev_by_f = {c["frame"]: c for c in prev["cameras"]}
-        common = sorted(set(cen_cur) & set(prev_cen))
-        if len(common) < 4:
-            log(f"  overlap too small ({len(common)} frames): chunk dropped", level="warn")
-            continue
-        # 1) 旋转：重叠帧朝向给出 M（cur -> prev 坐标）
-        M = _rotation_from_cameras(common, cams_prev_by_f, cams_cur_by_f)
-        # 2) 尺度与平移（都在 prev 坐标里，prev 到世界的那一层最后再复合）
-        s_loc, t_loc = _scale_translation(common, M, prev_cen, cen_cur)
-        # 3) 复合到世界系
-        R_w = prev["R"] @ M
-        s_w = prev["s"] * s_loc
-        t_w = prev["s"] * (prev["R"] @ t_loc) + prev["t"]
-
-        p_prev = np.array([prev["s"] * (prev["R"] @ prev_cen[f]) + prev["t"] for f in common])
-        world_cur = np.array([s_w * (R_w @ cen_cur[f]) + t_w for f in common])
-        resid = float(np.sqrt(np.mean(np.sum((world_cur - p_prev) ** 2, 1))))
-        diag = float(np.linalg.norm(np.percentile(p_prev, 95, 0) - np.percentile(p_prev, 5, 0))) or 1.0
-        rel = resid / diag
-        # 重叠帧本身在两块里的相对位姿偏差（尺度一致性检验）
-        pose_dev = float(np.median([
-            np.linalg.norm(np.asarray(cams_cur_by_f[f]["center"], float)
-                           - np.asarray(cams_prev_by_f[f]["center"], float)) / diag
-            for f in common])) if common else 0.0
-        if rel > max_align_resid_frac:
-            log(f"  alignment residual {resid:.3f} su ({rel * 100:.1f}% of extent) "
-                f"> {max_align_resid_frac * 100:.0f}%: chunk dropped", level="warn")
-            continue
-        placed.append({"chunk": cur, "R": R_w, "s": s_w, "t": t_w, "resid": resid,
-                       "cameras": cams})
-        log(f"  window {cur['win'][0]}..{cur['win'][-1]}: {len(common)} overlap frames, "
-            f"scale {s_loc:.4f}x, overlap residual {resid:.4f} su ({rel * 100:.1f}%)")
-
-    if len(placed) < 1:
+    # ---------------- 初始放置：第 0 块定义世界系，沿生成树传播
+    adj: dict[int, list[dict]] = {i: [] for i in range(len(ok))}
+    for e in edges:
+        adj[e["a"]].append(e)
+        adj[e["b"]].append(e)
+    placed: dict[int, dict] = {0: {"R": np.eye(3), "s": 1.0, "t": np.zeros(3)}}
+    queue = [0]
+    while queue:
+        i = queue.pop(0)
+        for e in adj[i]:
+            j = e["b"] if e["a"] == i else e["a"]
+            if j in placed:
+                continue
+            if e["a"] == i:                        # X_i = s (R X_j) + t
+                placed[j] = _compose(placed[i], e["R"], e["s"], e["t"])
+            else:                                  # 反向：X_j = s' R' (X_i - t') 形式
+                Rinv = e["R"].T
+                placed[j] = _compose(placed[i], Rinv, 1.0 / e["s"],
+                                     -(1.0 / e["s"]) * (Rinv @ e["t"]))
+            queue.append(j)
+    if not placed:
         raise RuntimeError("no chunk could be placed in the world frame")
+
+    # ---------------- 全局一致性：每个块同时吃进所有邻居的重叠约束
+    # 链式串接时第 k 块的误差已经累积了 k 层；这里让每块对着所有邻居重解一次，
+    # 误差被摊到整张图上，跑几轮即收敛（Gauss-Seidel）。
+    iters = 0
+    for it in range(8):
+        iters = it + 1
+        for k in sorted(placed):
+            if k == 0:
+                continue
+            loc: dict[int, np.ndarray] = {}
+            wr: dict[int, np.ndarray] = {}
+            rot_l: dict[int, np.ndarray] = {}
+            rot_w: dict[int, np.ndarray] = {}
+            for e in adj[k]:
+                j = e["b"] if e["a"] == k else e["a"]
+                if j not in placed or j not in adj[k]:
+                    continue
+                pj = placed[j]
+                for f in e["common"]:
+                    if f not in cams_by[k]:
+                        continue
+                    loc[f] = np.asarray(cams_by[k][f]["center"], float)
+                    wr[f] = pj["s"] * (pj["R"] @ np.asarray(cams_by[j][f]["center"], float)) + pj["t"]
+                    rot_l[f] = np.asarray(cams_by[k][f]["R"], float)
+                    rot_w[f] = np.asarray(cams_by[j][f]["R"], float) @ pj["R"].T
+            if len(loc) < 4:
+                continue
+            placed[k] = _fit_placement(loc, wr, rot_l, rot_w, placed[k])
+
+    # ---------------- 一致性报告：每条边独立验收，不合格的块整块剔除
+    centres = np.array([p["s"] * (p["R"] @ np.asarray(c["center"], float)) + p["t"]
+                        for k, p in placed.items() for c in ok[k]["out"]["cameras"]], float)
+    diag = float(np.linalg.norm(np.percentile(centres, 95, 0) - np.percentile(centres, 5, 0))) or 1.0
+    edge_rows = []
+    for e in edges:
+        a, b = e["a"], e["b"]
+        if a not in placed or b not in placed:
+            continue
+        resid, rel = _resid_frac(placed[a], placed[b], cams_by[a], cams_by[b],
+                                 e["common"], diag)
+        edge_rows.append({"a": a, "b": b, "n": len(e["common"]),
+                          "resid": round(resid, 4), "rel": round(float(rel), 4)})
+
+    best_rel: dict[int, float] = {k: 9.9 for k in placed}
+    for row in edge_rows:
+        for k in (row["a"], row["b"]):
+            best_rel[k] = min(best_rel.get(k, 9.9), row["rel"])
+    dropped = [k for k in placed if k != 0 and best_rel.get(k, 9.9) > max_align_resid_frac]
+    for k in dropped:
+        log(f"  window {ok[k]['win'][0]}..{ok[k]['win'][-1]}: best edge residual "
+            f"{best_rel[k] * 100:.1f}% > {max_align_resid_frac * 100:.0f}%: dropped",
+            level="warn")
+    for row in edge_rows:
+        log(f"  edge {ok[row['a']]['win'][0]}<->{ok[row['b']]['win'][0]}: "
+            f"{row['n']} shared frames, residual {row['resid']:.4f} su "
+            f"({row['rel'] * 100:.1f}%)")
+
+    use = [k for k in sorted(placed) if k not in dropped]
 
     # ---------------- 合并
     all_cams, P, C, E, T, OP, OF = [], [], [], [], [], [], []
     off = 0
-    for pl in placed:
-        cams = _transform_cameras(pl["cameras"], pl["R"], pl["s"], pl["t"])
+    for k in use:
+        pl = placed[k]
+        cams = _transform_cameras(ok[k]["out"]["cameras"], pl["R"], pl["s"], pl["t"])
         all_cams.extend(cams)
-        o = pl["chunk"]["out"]
+        o = ok[k]["out"]
         pts = _transform_points(np.asarray(o["points"], float), pl["R"], pl["s"], pl["t"])
         n = len(pts)
         P.append(pts)
@@ -227,11 +334,14 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
           "mean_track_len": float(T.mean()) if len(T) else 0.0,
           "fraction_track3plus": float((T >= 3).mean()) if len(T) else 0.0,
           "retired": 0, "tracks": int(len(P)),
-          "chunks": len(wins), "chunks_used": len(placed),
+          "chunks": len(wins), "chunks_used": len(use),
           "points_merged_raw": int(n_merged),
-          "align_residuals": [round(float(p["resid"]), 6) for p in placed]}
+          "chunk_edges": edge_rows, "graph_iterations": int(iters),
+          "max_edge_resid_frac": round(float(max((r["rel"] for r in edge_rows), default=0.0)), 4),
+          "align_residuals": [round(float(r["rel"]), 4) for r in edge_rows]}
     log(f"chunked result: {len(P)} points / {len(all_cams)} cameras from "
-        f"{len(placed)}/{len(wins)} windows, median reproj {st['median']:.2f} px")
+        f"{len(use)}/{len(wins)} windows, median reproj {st['median']:.2f} px, "
+        f"worst edge residual {st['max_edge_resid_frac'] * 100:.1f}%")
     return {"points": P, "colors": C, "errors": E, "track_len": T, "cameras": all_cams,
             "K": K, "stats": st, "obs_pid": OP, "obs_frame": OF}
 

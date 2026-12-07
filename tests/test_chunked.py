@@ -107,6 +107,64 @@ def test_two_chunks_recover_world_frame():
     assert merged["stats"]["chunks_used"] == 2
 
 
+def _pack_chunk(ids, points, centers, world_to_cam, sim, prefix):
+    """把世界坐标的一个子集塞进某块的局部坐标系：p_world = s * (R p_local) + t。"""
+    s, R, t = sim
+    P_local = ((np.asarray(points, float) - t) @ R) / s
+    cams = []
+    for k, fid in enumerate(ids):
+        R_w, _ = world_to_cam[fid]
+        C_l = ((centers[fid] - t) @ R) / s
+        R_l = R_w @ R
+        cams.append({"frame": k, "file": f"{prefix}{fid:04d}.jpg", "t": float(fid),
+                     "R": R_l.tolist(), "t": (-R_l @ C_l).tolist(),
+                     "center": C_l.tolist(), "n_points": int(len(P_local))})
+    return {"points": P_local, "colors": np.zeros((len(P_local), 3), np.uint8),
+            "errors": np.zeros(len(P_local)), "track_len": np.full(len(P_local), 2, np.int32),
+            "cameras": cams, "K": np.eye(3),
+            "stats": {"median": 0.5, "registered": len(ids), "frames": len(ids),
+                      "points": len(P_local)},
+            "obs_pid": np.repeat(np.arange(len(P_local)), 2).astype(np.int32),
+            "obs_frame": np.tile(np.array([0, 1], np.int32), len(P_local))}
+
+
+def test_three_chunks_use_graph_edges():
+    """三块、且 0 与 2 不直接相邻但共享 4 帧：必须走图而不是只串链。"""
+    centers, world_to_cam, points = _world_scene(n_frames=20, n_points=450, seed=3)
+    n = len(centers)
+    sims = [
+        (1.0, np.eye(3), np.zeros(3)),
+        (1.35, _rot("z", 40) @ _rot("x", 12), np.array([0.8, -1.1, 0.3])),
+        (0.72, _rot("y", -25) @ _rot("z", 15), np.array([-1.2, 0.6, -0.2])),
+    ]
+    wins = [[0, 12], [4, 16], [8, 20]]
+    outs = []
+    for k, (a, b) in enumerate(wins):
+        outs.append(_pack_chunk(list(range(a, b)), points[150 * k:150 * (k + 2)],
+                                centers, world_to_cam, sims[k], f"c{k}"))
+    calls = {"k": 0}
+
+    def engine_fn(sub_frames, frames_dir, K, **kw):
+        out = outs[calls["k"]]
+        calls["k"] += 1
+        return out
+
+    frames = [{"id": i, "file": f"f{i:04d}.jpg", "t": float(i), "width": 960,
+               "height": 540} for i in range(n)]
+    merged = chunked.reconstruct(frames, None, np.eye(3), chunk=12, overlap=8,
+                                 engine_fn=engine_fn, merge_voxel_frac=0.0)
+
+    cams_by_frame = {c["frame"]: c for c in merged["cameras"]}
+    max_err = max(np.linalg.norm(np.asarray(cams_by_frame[f]["center"], float) - centers[f])
+                  for f in range(n))
+    assert max_err < 5e-3, f"graph refinement left {max_err:.4f} of camera drift"
+    st = merged["stats"]
+    assert st["chunks_used"] == 3
+    pairs = {(r["a"], r["b"]) for r in st["chunk_edges"]}
+    assert (0, 2) in pairs, "non-adjacent chunks sharing frames must form an edge"
+    assert st["max_edge_resid_frac"] < 0.05
+
+
 def test_chunk_windows_cover_ends():
     for n in (10, 45, 95, 120, 301):
         wins = chunked.chunk_windows(n, 45, 15)

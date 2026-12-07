@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from . import calibrate as calib_mod
-from . import chunked, clean, dense
+from . import chunked, clean, dense, report
 from . import export as exp
 from . import cloud, engine_colmap, slam, viewer, videoio, world
 from .cloud import core_bounds
@@ -250,7 +250,13 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                            "stats": {k: st[k] for k in
                                                      ("median", "registered", "points",
                                                       "frames", "points_raw",
-                                                      "parallax_rejected")}})
+                                                      "parallax_rejected")},
+                                           # 分块图单独留一份，验收报告要逐边看残差
+                                           "chunked": {k: st[k] for k in
+                                                       ("chunks", "chunks_used", "chunk_edges",
+                                                        "graph_iterations", "max_edge_resid_frac",
+                                                        "points_merged_raw")
+                                                       if k in st} or None})
     _finish(job, "reconstruct", t, {"points": int(len(P)), "cameras": st["registered"],
                                     "engine": eng})
     return {"job": str(job), "engine": eng, "points": int(len(P)), "cameras": st["registered"],
@@ -378,6 +384,12 @@ def export(job: str | Path, *, title: str | None = None, max_view_points: int = 
 
     stats = exp.point_stats(P, floor_area=model["layers"]["floor_plan"].get("area"))
     qa = qa_report(job, stats=stats)
+    # 验收报告是交付物的一部分：一页纸看完注册率、最差帧、分块对齐、尺度来源
+    try:
+        rep = report.write(job, title=title or f"PointBridge · {job.name}")
+        files["report"] = rep["report"]
+    except Exception as e:  # 报告失败不该让已产出的几何交付失败
+        log(f"report generation skipped ({e})", level="warn")
     files_extra = {"point_stats": stats}
     _finish(job, "export", t, {**files, **files_extra})
     return {"job": str(job), "files": files, "stats": stats,
@@ -413,6 +425,7 @@ DEFAULT_GATES = {
     "min_mean_track_len": 2.2,
     "min_density_ppm2": 150,
     "max_frame_p90_px": 6.0,
+    "max_chunk_edge_resid_frac": 0.08,
 }
 
 
@@ -477,6 +490,18 @@ def qa_report(job: str | Path, *, stats: dict | None = None, gates: dict | None 
         cal["scale"]["camera_height_spread"] < 0.35, "vertical drift along the trajectory")
     add("reconstruction_engine", st.get("engine") or "native", True,
         "colmap = bundle-adjusted trajectories, chunked = long-video windows, native = fallback")
+    # 分块作业额外验收：块间图是否闭合、有没有块被踢
+    ch = (jload(job / "sparse" / "engine.json").get("chunked") or {}) if (job / "sparse" / "engine.json").exists() else {}
+    if ch.get("chunks"):
+        used, total = int(ch.get("chunks_used", 0)), int(ch["chunks"])
+        add("chunk_windows_used", f"{used}/{total}", used == total,
+            "windows that survived graph alignment (dropped windows are not merged)")
+        add("chunk_edges", int(len(ch.get("chunk_edges") or [])), True,
+            f"shared-frame edges in the chunk graph ({ch.get('graph_iterations', 0)} refinement passes)")
+        worst = float(ch.get("max_edge_resid_frac", 0.0))
+        add("chunk_edge_resid", f"{worst * 100:.1f}%", worst <= G["max_chunk_edge_resid_frac"],
+            f"worst overlap residual across the chunk graph (gate <= "
+            f"{G['max_chunk_edge_resid_frac'] * 100:.0f}% of scene extent)")
     n_bad = sum(1 for c in checks if not c["ok"])
     verdict = "pass" if n_bad == 0 else ("warn" if n_bad <= 2 else "fail")
     qa = {"verdict": verdict, "failed_checks": n_bad, "checks": checks,
@@ -502,6 +527,13 @@ def _qa_md(qa: dict) -> str:
     lines += ["", "> 标签来自尺寸启发式，不是训练过的语义分类器。",
               "> 只有提供尺度锚点时输出才是米制。", ""]
     return "\n".join(lines)
+
+
+def generate_report(job: str | Path, *, title: str | None = None) -> dict:
+    """重新生成本地验收报告（不重跑几何）。"""
+    job = Path(job).expanduser().resolve()
+    _require(job, "export")
+    return report.write(job, title=title)
 
 
 # ------------------------------------------------------------------ one-shot

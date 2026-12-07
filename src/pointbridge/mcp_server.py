@@ -134,6 +134,15 @@ TOOLS = [
                         "required": ["job"]},
     },
     {
+        "name": "pb_report",
+        "description": "One-page HTML acceptance report for a finished job: geometry at a glance, "
+                       "every gate with pass/warn, the chunk graph edges and their residuals, the "
+                       "worst frames by p90 reprojection, and the list of delivered files.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"}, "title": {"type": "string"}},
+                        "required": ["job"]},
+    },
+    {
         "name": "pb_status",
         "description": "Read manifest: which stages ran, timings, stale flags, summary and artifacts.",
         "inputSchema": {"type": "object", "properties": {"job": {"type": "string"}},
@@ -264,6 +273,7 @@ DISPATCH = {
         a["job"], title=a.get("title"), mesh=a.get("mesh", True),
         max_view_points=a.get("max_view_points", 120_000), las=a.get("las", True)),
     "pb_qa": lambda a: pipeline.qa_report(a["job"], gates=a.get("gates")),
+    "pb_report": lambda a: pipeline.generate_report(a["job"], title=a.get("title")),
     "pb_status": lambda a: pipeline.status(a["job"]),
     "pb_query": _query,
     "pb_list_jobs": _jobs,

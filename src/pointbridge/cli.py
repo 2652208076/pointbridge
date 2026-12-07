@@ -163,6 +163,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--gate", action="append", default=[],
                     help="override a threshold, e.g. --gate min_density_ppm2=300")
 
+    # report
+    sp = sub.add_parser("report", help="one-page acceptance report (HTML)")
+    add_job_args(sp)
+    sp.add_argument("--title")
+
     # status
     sp = sub.add_parser("status", help="manifest / stage state")
     add_job_args(sp)
@@ -299,6 +304,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.strict and qa["verdict"] != "pass":
                 log(f"strict mode: verdict {qa['verdict']} -> exit 2", level="err")
                 return 2
+            return 0
+
+        if args.cmd == "report":
+            r = pipeline.generate_report(args.job, title=args.title)
+            _out(r, js, f"report {r['report']}\nverdict {r['verdict']}  "
+                        f"({r['failed_checks']} gate(s) missed, {r['checks']} checks)")
             return 0
 
         if args.cmd == "status":

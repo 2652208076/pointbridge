@@ -66,7 +66,9 @@ pbridge run scan.mp4 job/scan --engine colmap --chunk 45 --chunk-overlap 15
 
 Each window is reconstructed on its own, then placed by solving rotation from the camera orientations of the overlap frames, scale from baseline-length ratios, and translation from centroid differences; a window whose overlap residual exceeds 8% of the scene extent is dropped whole. The merge voxel-dedupes points, dedupes cameras by frame, and runs an outlier clean-up. Chunk models are cached and reused, so a crash no longer costs the whole run.
 
-120-frame benchmark: 4/4 windows aligned (residuals 0.7% / 0.3% / 1.5%), 120/120 cameras, 0.49 px median reprojection, 0.0117 m trajectory ATE.
+Chunks are not just chained: any two sharing >=4 registered frames form a graph edge, a spanning tree seeds the placements, then every chunk is re-solved against *all* its neighbours (Gauss-Seidel, 8 passes) so error spreads over the graph instead of accumulating layer by layer. Each edge is gated separately; a chunk whose best edge residual exceeds 8% is dropped.
+
+120-frame benchmark: 4/4 windows aligned (edge residuals 0.1% / 0.1% / 0.3% of scene extent), 120/120 cameras, 0.49 px median reprojection, 0.0117 m trajectory ATE.
 
 ## Calibration: only claims what it measures
 
@@ -88,7 +90,7 @@ World frame: X right, Y forward, Z up, origin on the ground under the trajectory
 {"mcpServers": {"pointbridge": {"command": "pbridge", "args": ["mcp"]}}}
 ```
 
-12 tools: `pb_run`, `pb_ingest`, `pb_reconstruct`, `pb_calibrate`, `pb_world_model`, `pb_export`, `pb_qa`, `pb_status`, `pb_query`, `pb_list_jobs`, `pb_demo`, `pb_bench`. `initialize` returns the workflow instructions; `tools/call` errors come back as `isError` text; all logging goes to stderr so stdout stays a clean JSON-RPC channel.
+13 tools: `pb_run`, `pb_ingest`, `pb_reconstruct`, `pb_calibrate`, `pb_world_model`, `pb_export`, `pb_qa`, `pb_report`, `pb_status`, `pb_query`, `pb_list_jobs`, `pb_demo`, `pb_bench`. `initialize` returns the workflow instructions; `tools/call` errors come back as `isError` text; all logging goes to stderr so stdout stays a clean JSON-RPC channel.
 
 ## Known limits
 
