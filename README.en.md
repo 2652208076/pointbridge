@@ -233,6 +233,28 @@ Three details decide whether that yield is actually realised:
 
 Densification does not touch poses, so the ATE is unchanged (4.20 cm / 1.17 cm); it only makes the cloud thick enough for the world model to measure floors and outlines.
 
+## The floor: locating the plane is not the same as measuring its flatness
+
+`ground_rms` was the one red light (0.12 m against a 0.05 m gate). The previous release blamed it on depth noise at range; this release measured it and found something simpler: **the floor has no points at all.**
+
+In the test scene the floor is a pure black, untextured plane. Feature-based methods cannot triangulate it, dense matching cannot fill it in, so the "ground inliers" are really the bottoms of wall feet and table legs - their thickness is triangulation noise, not floor relief. Mixing the two into one rms invites the reader to think the floor was measured badly.
+
+`calibrate` now decides this explicitly, with three criteria normalised by camera height:
+
+| criterion | meaning | five windows | 120 frames | a real floor |
+|---|---|---|---|---|
+| `core_frac` | points within +-0.035h over points within +-0.21h | 0.157 | 0.185 | > 0.4 |
+| `peak_ratio` | areal density in the band over the two-band width above it | 1.79 | 2.07 | > 3 |
+| `coverage` | share of XY cells the band actually hits | 0.152 | 0.160 | > 0.3 |
+
+All three miss, so `floor_layer.observable = false` and QA stops printing a fake rms:
+
+- `ground_observable` = `no` (this is the check that needs attention - the scene does not support the measurement);
+- `ground_rms_m` = `n/a`, annotated "this slab holds structure bottoms, not floor points";
+- the plane itself stays `ransac-plane`: **the plane is right** (every wall foot sits on it, 8,249 points, 0.25 deg tilt). What is wrong is the step from "plane located" to "floor flatness measured".
+
+To actually measure floor flatness, either give the floor texture or change method (MVS, or a plane prior with multi-view consistency). Neither is inside what feature-based densification can do, so the honest answer is "not measurable here", not "0.12 m, failing".
+
 ## Calibration: only claims what it measures
 
 - **Gravity** — average of all camera up vectors.

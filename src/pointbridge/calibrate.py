@@ -89,6 +89,46 @@ def find_ground(P: np.ndarray, up_hint: np.ndarray, diag: float, cam_centers: np
     return best[1], best[2], best[3]
 
 
+def floor_layer(P: np.ndarray, mask: np.ndarray, cam_h: float) -> dict:
+    """地面到底是不是"一层能被测到的面"。
+
+    特征法只能采到有纹理的表面。测试场景里的地板是一片没有纹理的纯色平面，
+    于是"地面内点"其实只是墙脚、桌腿这些立面的底部投影——它们的厚度反映的是
+    三角化深度噪声，不是地板起伏。把两者混在一起报一个 rms，读的人会以为
+    地板测得不准，实际是"地板一个点都没有"。
+
+    三个判据（都以相机高度归一，换场景不用重调）：
+
+        core_frac  地面带（±0.035h）的点占地面片（±0.21h）的比例
+        peak_ratio 地面带的面密度 / 上方两倍宽的面密度：真地板会明显成层
+        coverage   地面带内点占到的 XY 网格比例：地板被采到时是铺开的，
+                   不是沿着墙脚的一条边
+    """
+    h = float(cam_h) or 1.0
+    band, slab = 0.035 * h, 0.21 * h
+    z = P[:, 2]
+    n_slab = int(np.sum(np.abs(z) < slab))
+    n_core = int(np.sum(np.abs(z) < band))
+    n_up = int(np.sum((z >= band) & (z < 3.0 * band)))
+    core_frac = n_core / max(n_slab, 1)
+    # 面密度（每单位高度），避免带宽不同直接比点数
+    peak_ratio = (n_core / band) / (n_up / (2.0 * band) + 1e-9)
+    coverage = 0.0
+    if mask.any():
+        g = P[mask]
+        cell = 0.25 * h
+        cells = np.floor(g[:, :2] / cell).astype(np.int64)
+        n_cells = len(set(map(tuple, cells)))
+        span = (np.ptp(g[:, 0]) / cell + 1) * (np.ptp(g[:, 1]) / cell + 1)
+        coverage = float(n_cells / max(span, 1.0))
+    observable = bool(core_frac >= 0.40 and peak_ratio >= 3.0 and coverage >= 0.30)
+    return {"observable": observable, "core_frac": round(float(core_frac), 3),
+            "peak_ratio": round(float(peak_ratio), 2),
+            "coverage": round(coverage, 3),
+            "band_m": round(float(band), 4), "slab_m": round(float(slab), 4),
+            "band_points": n_core, "inliers": int(mask.sum())}
+
+
 def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | None = None,
               scale: float | None = None, up_axis: str = "auto",
               refine_ground: bool = True, ref_distance: float | None = None,
@@ -197,6 +237,12 @@ def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | No
     if ground_mask.any():
         ground_rms = float(np.sqrt(np.mean(P4[ground_mask, 2] ** 2)))
     heights = np.array([c["center"][2] for c in cams1])
+    layer = floor_layer(P4, ground_mask, float(np.median(heights)))
+    if plane_ok and not layer["observable"]:
+        log("floor plane located but the floor carries no measurable layer: "
+            f"core_frac {layer['core_frac']:.2f} / peak_ratio {layer['peak_ratio']:.2f} / "
+            f"coverage {layer['coverage']:.2f} — ground_rms is a slab statistic, "
+            "not a floor measurement", level="warn")
     report = {
         "frame": {"convention": "X right, Y forward, Z up (right-handed)",
                   "origin": "ground point under trajectory centroid",
@@ -213,6 +259,9 @@ def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | No
             "ground_rms": None if ground_rms is None else round(ground_rms, 5),
             "ground_plane_after": "z = 0",
             "verified": bool(plane_ok),
+            "floor_layer": layer,
+            "ground_rms_meaning": ("floor flatness" if layer["observable"]
+                                  else "structure-bottom slab (floor itself unobserved)"),
         },
         "scale": {
             "source": source,

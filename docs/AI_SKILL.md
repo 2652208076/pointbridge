@@ -104,6 +104,7 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 | `chunk_merge_reproj` 超 1.5 px | `engine.json.chunked.fusion` 的 `obs_median_after_px`、`moved` | 合并这一层没修好：看 `moved` 是否接近 0（说明点早就对齐）还是明显偏高且没降下来（说明块间对齐有问题，回去查 `chunk_edge_resid`） |
 | 中位重投影 > 2 px | 同上 | 换 COLMAP；native 引擎没有 BA，别指望压到 1 px 以下 |
 | ATE > 5% 轨迹长度 | `pbridge bench` | COLMAP + 更多帧；native 的极限就在这里 |
+| `ground_observable: no` | `calibration.json.gravity.floor_layer` 的 `core_frac` / `peak_ratio` / `coverage` | 平面定得住、地板本身没被采到（纯色无纹理的常见结果）。此项不是缺陷惩罚，是场景不满足测量条件：别去放松门槛，改补拍带纹理的地板、或换 MVS / 平面先验 |
 | `ground_plane: unverified` | `calibration.json.gravity` | 低纹理地板采不到点是常态：改 `--scale` 直接钉尺度，或补拍地板（俯角 30–45°、慢移） |
 | `floor_area` 明显大于户型 | `world.json.stats.extent_oriented_m` | 提高 `core_trim`；检查点云是否有穿墙点 |
 | 对象数量暴涨 | `objects.json` | 调大 `cluster_eps`（0.22 → 0.35），或调高 `min_object_points` |

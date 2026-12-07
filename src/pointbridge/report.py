@@ -250,6 +250,18 @@ def render_html(d: dict) -> str:
         "explicit": "尺度由 --scale 直接给定。",
         "uncalibrated": "没有尺度锚点，输出单位是 scene-unit，不是米。",
     }.get(anchor, "")
+    gv = d["gravity"] or {}
+    ly = gv.get("floor_layer") or {}
+    ground_note = ""
+    if gv.get("verified") and ly and not ly.get("observable", True):
+        ground_note = (f" 地面平面已经定下来（墙脚都落在它上面），但这块地板本身没有可测的面："
+                       f"地面带内点只占地面的 {ly.get('core_frac')}，层峰比 "
+                       f"{ly.get('peak_ratio')}，XY 覆盖 {ly.get('coverage')}。"
+                       f"纯色无纹理的地板，任何特征法都三角化不出点，所以 ground_rms 在这里判"
+                       f"不可测，而不是判不准。")
+    elif gv.get("verified") and ly:
+        ground_note = (f" 地面被采到了（core_frac {ly.get('core_frac')}、覆盖 "
+                       f"{ly.get('coverage')}），ground_rms 就是地板本身的平整度。")
 
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -263,7 +275,7 @@ def render_html(d: dict) -> str:
 
 <h2>几何概览</h2>
 <div class="kv">{kv_html}</div>
-<p class="note">尺度锚点：<code>{_esc(anchor)}</code>。{_esc(anchor_note)}</p>
+<p class="note">尺度锚点：<code>{_esc(anchor)}</code>。{_esc(anchor_note)}{_esc(ground_note)}</p>
 
 <h2>门禁检查（未通过 {_esc(d['failed'] if d['failed'] is not None else '-')} 项）</h2>
 <table><tr><th>检查项</th><th>数值</th><th>结果</th><th>说明</th></tr>{''.join(rows)}</table>

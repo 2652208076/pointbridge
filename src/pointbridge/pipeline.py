@@ -497,9 +497,21 @@ def qa_report(job: str | Path, *, stats: dict | None = None, gates: dict | None 
     add("scale_anchored", cal["scale"]["source"], cal["scale"]["source"] != "uncalibrated",
         "metric units need an anchor: --cam-height, --ref-distance or --scale")
     if cal["gravity"].get("verified"):
-        g = cal["gravity"].get("ground_rms") or 99.0
-        add("ground_rms_m", round(float(g), 4), float(g) < 0.05,
-            "residual of ground inliers to z=0")
+        layer = cal["gravity"].get("floor_layer") or {}
+        if layer.get("observable", True):
+            g = cal["gravity"].get("ground_rms") or 99.0
+            add("ground_rms_m", round(float(g), 4), float(g) < 0.05,
+                "residual of ground inliers to z=0")
+        else:
+            # 平面是对的（墙脚都落在它上面），但这块地板本身没有被采到：任何
+            # 特征法都三角化不出一片纯色平面。此时报 rms 是在量墙脚的厚度，
+            # 读数没有意义——判"不可测"，而不是判"测得不准"。
+            add("ground_observable", "no", False,
+                f"floor layer not observed (core_frac {layer.get('core_frac')}, "
+                f"peak_ratio {layer.get('peak_ratio')}, coverage {layer.get('coverage')}): "
+                "the plane is right (wall feet sit on it) but there is no floor surface to measure")
+            add("ground_rms_m", "n/a", True,
+                "not applicable: the slab contains structure bottoms, not floor points")
     else:
         add("ground_plane", "unverified", False,
             "no measurable floor in the sparse cloud; floor placed at trajectory height")
