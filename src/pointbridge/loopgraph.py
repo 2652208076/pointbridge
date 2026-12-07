@@ -121,9 +121,14 @@ def estimate_edge(out_a: dict, out_b: dict, pairs: list[dict], K: np.ndarray,
     cB = np.mean([np.asarray(cam_b[j]["center"], float) for j in js], axis=0)
     t = cA - s * (R @ cB)
     spread = float(np.std(ratios)) / max(s, 1e-9)
+    # 只有 2 帧被钉住时基线只有 1 条，尺度"离散度"恒等于 0——看着完美，其实毫无
+    # 冗余。所以额外给一个置信度：钉住的帧越多越可信，2 帧记 0。
+    red = max(0, len(ratios) - 1)
+    confidence = red / (red + 1.0)
     return {"a": None, "b": None, "type": "loop", "R": R, "s": s, "t": t,
             "pnp_frames": len(poses), "pairs": used, "poses": poses,
             "scale_spread": round(spread, 4),
+            "baselines": len(ratios), "confidence": round(float(confidence), 3),
             "fit_px": round(float(np.mean([p["inliers"] for p in used])), 1)}
 
 
@@ -165,70 +170,123 @@ def _mapping(edges: list[dict]) -> dict[tuple[int, int], dict]:
     return out
 
 
+def find_cycles(edges: list[dict], *, max_len: int = 10,
+                max_cycles: int = 64) -> list[list[int]]:
+    """枚举窗口图上的简单环（不只是三角）。
+
+    以最小节点为起点、只往编号更大的节点走，保证每个环只出现一次；``max_len``
+    限制环长——长链绕回来的环很容易在稀疏图上爆炸，超过 64 个环就停，够用即可。
+    """
+    adj: dict[int, list[int]] = {}
+    for e in edges:
+        a, b = int(e["a"]), int(e["b"])
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    for k in adj:
+        adj[k] = sorted(set(adj[k]))
+    nodes = sorted(adj)
+    cycles: list[list[int]] = []
+    seen: set[frozenset] = set()
+
+    def walk(start: int, v: int, path: list[int]) -> None:
+        if len(cycles) >= max_cycles:
+            return
+        for w in adj.get(v, []):
+            if w == start and len(path) >= 3:
+                # 从起点出发的两个方向会各走一遍同一个环，按节点集合去重
+                key = frozenset(path)
+                if key not in seen:
+                    seen.add(key)
+                    cycles.append(list(path))
+            elif w > start and w not in path and len(path) < max_len:
+                path.append(w)
+                walk(start, w, path)
+                path.pop()
+
+    for s in nodes:
+        walk(s, s, [s])
+        if len(cycles) >= max_cycles:
+            break
+    return cycles
+
+
 def cycle_check(edges: list[dict], diag: float | None = None, *,
                 max_deg: float = 2.0, max_scale_pct: float = 3.0,
-                max_trans_pct: float = 4.0) -> dict:
-    """在窗口图上找三角环，量不闭合，并指认最可疑的那条边。
+                max_trans_pct: float = 4.0, max_len: int = 10) -> dict:
+    """在窗口图上枚举所有简单环（三角、四边、直到 max_len），量不闭合，并指认最可疑的边。
 
-    每条环给出三类偏差：绕一圈的尺度（应回到 1）、旋转（应回到单位阵）、
+    每个环给出三类偏差：绕一圈的尺度（应回到 1）、旋转（应回到单位阵）、
     平移（应回到 0，按场景对角线归一）。都通过才算整体一致。
 
     `diag` 可以传 None——各块的局部尺度互不相同，世界系对角线此时还没算出来；
-    这种情况下平移项按三条边平移量的和归一，得到一个无量纲的偏差百分比。
+    这种情况下平移项按环上各边平移量之和归一，得到一个无量纲的偏差百分比。
     """
     m = _mapping(edges)
-    nodes = sorted({int(e["a"]) for e in edges} | {int(e["b"]) for e in edges})
-    cycles = []
-    for ia in range(len(nodes)):
-        for ib in range(ia + 1, len(nodes)):
-            for ic in range(ib + 1, len(nodes)):
-                a, b, c = nodes[ia], nodes[ib], nodes[ic]
-                if not all(k in m for k in ((a, b), (b, c), (c, a))):
-                    continue
-                # 三条边：b->c、c->a、a->b，串起来是 b 回到 b
-                e_bc, e_ca, e_ab = m[(c, b)], m[(a, c)], m[(b, a)]
-                loop = compose(compose(e_bc, e_ca), e_ab)
-                ref = diag if diag else float(sum(np.linalg.norm(np.asarray(e["t"], float))
-                                                  for e in (e_bc, e_ca, e_ab)))
-                scale_pct = abs(float(loop["s"]) - 1.0) * 100.0
-                deg = _rot_deg(loop["R"], np.eye(3))
-                trans_pct = float(np.linalg.norm(loop["t"])) / max(ref, 1e-9) * 100.0
-                # 每条边对照"另外两条走出来的同向变换"。注意：只有尺度被掰歪时，
-                # 三条边的偏差是一模一样的（对称歧义），所以排序里再掺一个边的
-                # 自证质量（PnP 尺度离散度）当 tie-break，别让纯几何把锅端平
-                worst_side, worst_score = None, -1.0
-                for (u, v), w in (((a, b), c), ((b, c), a), ((c, a), b)):
-                    alt = compose(m[(w, v)], m[(u, w)])   # v -> w -> u
-                    direct = m[(u, v)]
-                    d_scale = abs(float(direct["s"]) / max(float(alt["s"]), 1e-9) - 1.0) * 100.0
-                    d_deg = _rot_deg(np.asarray(direct["R"], float), np.asarray(alt["R"], float))
-                    d_trans = float(np.linalg.norm(np.asarray(direct["t"], float)
-                                                   - np.asarray(alt["t"], float))) \
-                        / max(ref, 1e-9) * 100.0
-                    own = float(direct.get("scale_spread") or 0.0) * 100.0
-                    score = max(d_scale / max_scale_pct, d_deg / max_deg,
-                                d_trans / max_trans_pct) + 0.5 * own / max_scale_pct
-                    if score > worst_score:
-                        worst_score, worst_side = score, (min(u, v), max(u, v))
-                cycles.append({"a": a, "b": b, "c": c,
-                               "scale_pct": round(scale_pct, 3),
-                               "rot_deg": round(deg, 3),
-                               "trans_pct": round(trans_pct, 3),
-                               "suspect": worst_side,
-                               "ok": (scale_pct <= max_scale_pct and deg <= max_deg
-                                      and trans_pct <= max_trans_pct)})
-    if not cycles:
+    rows = []
+    for nodes in find_cycles(edges, max_len=max_len):
+        n = len(nodes)
+        # 每一步 v_k -> v_{k+1}（最后一步回到 v_0）
+        steps = [m[(nodes[k + 1], nodes[k])] for k in range(n - 1)]
+        steps.append(m[(nodes[0], nodes[-1])])
+        loop = steps[0]
+        for st in steps[1:]:
+            loop = compose(loop, st)
+        ref = diag if diag else float(sum(np.linalg.norm(np.asarray(e["t"], float))
+                                          for e in steps))
+        scale_pct = abs(float(loop["s"]) - 1.0) * 100.0
+        deg = _rot_deg(loop["R"], np.eye(3))
+        trans_pct = float(np.linalg.norm(loop["t"])) / max(ref, 1e-9) * 100.0
+        # 每条边走"剩下的边走一圈"的同向变换做对照。注意：只有尺度被掰歪时，
+        # 环上各边的偏差是一模一样的（对称歧义），所以排序里再掺一个边的自证
+        # 质量（PnP 尺度离散度）当 tie-break，别让纯几何把锅端平
+        worst_side, worst_score = None, -1.0
+        for p in range(n):
+            rest = steps[p + 1:] + steps[:p]
+            if not rest:
+                continue
+            alt = rest[0]
+            for st in rest[1:]:
+                alt = compose(alt, st)
+            alt = inverse(alt)                     # 转成与第 p 步同向
+            direct = steps[p]
+            d_scale = abs(float(direct["s"]) / max(float(alt["s"]), 1e-9) - 1.0) * 100.0
+            d_deg = _rot_deg(np.asarray(direct["R"], float), np.asarray(alt["R"], float))
+            d_trans = float(np.linalg.norm(np.asarray(direct["t"], float)
+                                           - np.asarray(alt["t"], float))) \
+                / max(ref, 1e-9) * 100.0
+            own = float(direct.get("scale_spread") or 0.0) * 100.0
+            conf = float(direct.get("confidence", 1.0))
+            score = (max(d_scale / max_scale_pct, d_deg / max_deg,
+                         d_trans / max_trans_pct)
+                     + 0.5 * own / max_scale_pct        # 自己离散度大 → 更可疑
+                     + 0.6 * (1.0 - conf))              # 冗余不足（2 帧）→ 更可疑
+            u, v = nodes[p], nodes[(p + 1) % n]
+            if score > worst_score:
+                worst_score, worst_side = score, (min(u, v), max(u, v))
+        rows.append({"nodes": nodes, "len": n,
+                     "a": nodes[0], "b": nodes[1], "c": nodes[2] if n > 2 else None,
+                     "scale_pct": round(scale_pct, 3),
+                     "rot_deg": round(deg, 3),
+                     "trans_pct": round(trans_pct, 3),
+                     "suspect": worst_side,
+                     "score": round(float(worst_score), 3),
+                     "ok": (scale_pct <= max_scale_pct and deg <= max_deg
+                            and trans_pct <= max_trans_pct)})
+    if not rows:
         return {"cycles": 0, "ok": None, "worst": None, "prune": None, "rows": []}
-    bad = [cy for cy in cycles if not cy["ok"]]
-    worst = max(cycles, key=lambda cy: max(cy["scale_pct"] / max_scale_pct,
-                                           cy["rot_deg"] / max_deg,
-                                           cy["trans_pct"] / max_trans_pct))
+    bad = [r for r in rows if not r["ok"]]
+    worst = max(rows, key=lambda r: max(r["scale_pct"] / max_scale_pct,
+                                        r["rot_deg"] / max_deg,
+                                        r["trans_pct"] / max_trans_pct))
     prune = None
     if bad:
-        # 有多圈同时坏时，优先砍掉出现次数最多的那条边
-        votes: dict[tuple[int, int], int] = {}
-        for cy in bad:
-            votes[cy["suspect"]] = votes.get(cy["suspect"], 0) + 1
+        # 多圈同时坏时按"坏的程度"加权投票；同一圈里只投给它自己指认的那条
+        votes: dict[tuple[int, int], float] = {}
+        for r in bad:
+            w = max(r["scale_pct"] / max_scale_pct, r["rot_deg"] / max_deg,
+                    r["trans_pct"] / max_trans_pct)
+            s = tuple(r["suspect"])
+            votes[s] = votes.get(s, 0.0) + float(w)
         prune = max(votes, key=lambda k: votes[k])
-    return {"cycles": len(cycles), "ok": not bad, "worst": worst,
-            "prune": list(prune) if prune else None, "rows": cycles}
+    return {"cycles": len(rows), "ok": not bad, "worst": worst,
+            "prune": list(prune) if prune else None, "rows": rows}

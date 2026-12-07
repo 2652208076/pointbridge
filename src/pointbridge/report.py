@@ -160,7 +160,8 @@ def render_html(d: dict) -> str:
             w = lc.get("worst") or {}
             state = "一致" if lc.get("ok") else "不一致"
             pruned = lc.get("pruned") or {}
-            cyc_note = (f" 窗口图有 {lc['cycles']} 个三角环，最差一圈尺度 "
+            cyc_note = (f" 窗口图有 {lc['cycles']} 个环（最长 {w.get('len', 3)} 个窗口），最差一圈 "
+                        f"{w.get('nodes')} 尺度 "
                         f"{w.get('scale_pct')}% / 旋转 {w.get('rot_deg')}° / 平移 "
                         f"{w.get('trans_pct')}%，{state}")
             if pruned.get("edge"):

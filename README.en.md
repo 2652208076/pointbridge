@@ -139,7 +139,22 @@ With three or more windows the edges form triangles. Each edge is estimated inde
 
 So the graph gets one cycle check: walking the triangle should bring you back to where you started — scale at 1, rotation at identity, translation at 0. All three must pass, gate `loop_cycle` (scale <= 3%, rotation <= 2 deg, translation <= 4% normalised). If it fails, the most suspicious edge is dropped and the graph is rebuilt once; the removal is recorded in `chunked.loop_cycle.pruned`.
 
-One limitation has to be stated plainly: **a pure scale error is symmetric on a triangle** — all three edges deviate identically, so geometry alone cannot say which one is wrong. "Most suspicious" ranks geometry plus the edge's own self-consistency (PnP scale spread), which is a best guess, not a verdict. Once the edge is removed the cycle is gone and only per-edge residuals remain.
+Cycles are not limited to triangles: `find_cycles` enumerates every simple cycle up to 10 windows, so a five-window ring is checked too.
+
+One limitation has to be stated plainly: **a pure scale error is symmetric on a triangle** — all three edges deviate identically, so geometry alone cannot say which one is wrong. "Most suspicious" ranks geometry, the edge's own self-consistency (PnP scale spread) and a **redundancy penalty**; it is a best guess, not a verdict. The redundancy term exists for a specific trap: an edge pinned by only 2 frames has a single baseline, so its scale "spread" is exactly 0 — it looks perfect and is the least trustworthy edge in the graph.
+
+Five windows (`--chunk 12 --chunk-overlap 0`, 60 frames, no shared frames) hit exactly that trap:
+
+| stage | what happened |
+|---|---|
+| edges | 6 PnP edges (8/7/2/9/7/8 pinned frames); edge 0<->4 had just 2 frames and a 0.0% spread |
+| first verdict | triangle 0-2-4 off by **5.968%** in scale; ranking by spread alone blamed 0<->2 |
+| after the penalty | blamed **0<->4** (2 frames, conf = 0) and removed it |
+| after pruning | one 5-node ring left, [0,2,4,1,3]: scale **0.208%**, rotation **0.365 deg**, translation 1.504% |
+
+Final five-window result: 60/60 registered, median reprojection 0.21 px, 13,922 points, loop epipolar residual 0.5 px; 15 gates, only point density and ground rms missed.
+
+**But there is a price for slicing this fine**: the shape is right while the *metric scale* drifts. On the same clip the rigid ATE (no scale fit) is **2.15 m** and only drops to **7.3 cm** when scale is fitted; the three-window run's rigid ATE is **0.096 m**. More windows and more pruned edges means more room for global scale to wander. Practically: keep windows at 30-45 frames; use very fine slicing to answer "does it connect", not to quote metric sizes.
 
 Measured on the same 60-frame two-lap clip sliced into three windows with `--chunk 20 --chunk-overlap 0`, so **no window shares a single frame with another**:
 

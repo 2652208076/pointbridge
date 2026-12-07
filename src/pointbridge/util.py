@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 SCHEMA = "pointbridge.world/1"
 
 

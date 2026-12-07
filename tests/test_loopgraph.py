@@ -109,7 +109,59 @@ def test_cycle_check_consistent_triangle():
     assert cyc["cycles"] == 1
     assert cyc["ok"] is True, cyc["worst"]
     w = cyc["worst"]
+    assert w["len"] == 3
     assert w["scale_pct"] < 0.01 and w["rot_deg"] < 0.05 and w["trans_pct"] < 0.01
+
+
+def _ring(n_edges=5):
+    """五块首尾相接的长环：0-1-2-3-4-0，各步都是独立估的相似变换。"""
+    edges = []
+    rs = [1.1, 0.92, 1.05, 0.95, 1.02]
+    axes = ["z", "y", "x", "z"]
+    degs = [7.0, -5.0, 3.0, 6.0]
+    for k in range(n_edges - 1):
+        edges.append({"a": k, "b": k + 1, "type": "loop", "s": rs[k],
+                      "R": _rot(axes[k], degs[k]),
+                      "t": np.array([0.1 * (k + 1), -0.05 * k, 0.02 * (k - 2)])})
+    # 收口边 4->0：先用其余四条按行走方向推出 0->4，再取逆，保证这个环天然闭合
+    walk = loopgraph.inverse(edges[0])               # 0 -> 1
+    for st in edges[1:]:
+        walk = loopgraph.compose(walk, loopgraph.inverse(st))   # 1 -> 2 -> 3 -> 4
+    closing = loopgraph.inverse(walk)                # 4 -> 0
+    edges.append({**closing, "a": 0, "b": 4, "type": "loop"})
+    return edges
+
+
+def test_cycle_check_long_cycle():
+    edges = _ring(5)
+    cyc = loopgraph.cycle_check(edges, max_len=10)
+    assert cyc["cycles"] == 1, cyc["cycles"]
+    assert cyc["ok"] is True, cyc["worst"]
+    assert cyc["worst"]["len"] == 5
+    assert cyc["worst"]["nodes"] == [0, 1, 2, 3, 4]
+    assert cyc["worst"]["scale_pct"] < 0.05
+
+
+def test_cycle_check_long_cycle_catches_bad_edge():
+    edges = _ring(5)
+    edges[1]["s"] *= 1.06                    # 把 1-2 这条掰歪 6%
+    cyc = loopgraph.cycle_check(edges, max_len=10)
+    assert cyc["cycles"] == 1
+    assert cyc["ok"] is False
+    # 存储方向是 b->a，掰大 s 等于把"1->2"这一步压小，所以环尺度偏 ~5.7%
+    assert 4.0 < cyc["worst"]["scale_pct"] < 8.0, cyc["worst"]
+    assert cyc["prune"] is not None
+    rest = [e for e in edges if (int(e["a"]), int(e["b"])) != tuple(cyc["prune"])]
+    assert loopgraph.cycle_check(rest, max_len=10)["cycles"] == 0
+
+
+def test_find_cycles_ignores_non_cycles():
+    # 一条链 0-1-2 不是环；补一条 0-2 才成环
+    chain = [{"a": 0, "b": 1, "s": 1.0, "R": np.eye(3), "t": np.zeros(3)},
+             {"a": 1, "b": 2, "s": 1.0, "R": np.eye(3), "t": np.zeros(3)}]
+    assert loopgraph.find_cycles(chain) == []
+    chain.append({"a": 0, "b": 2, "s": 1.0, "R": np.eye(3), "t": np.zeros(3)})
+    assert loopgraph.find_cycles(chain) == [[0, 1, 2]]
 
 
 def test_cycle_check_catches_bad_edge():

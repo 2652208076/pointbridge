@@ -253,25 +253,38 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
         log(f"chunked graph: +{len(loop_edges)} cross-window loop edges")
 
     # ---------------- 环上闭合：每条边单独看都可能合格，绕一圈不回来才是问题
-    # 三块以上时，窗口之间的边组成三角环。每条边都是独立估的，绕着环走一圈必须
-    # 回到原点：尺度回到 1、旋转回到单位阵、平移回到 0。回不到就说明其中一条是
-    # 坏的——用"去掉它、靠另外两条走"的对照指认出来，砍掉它再继续。
+    # 三块以上时，窗口之间的边组成环（三角、四边、长链绕回来的大环）。每条边都是
+    # 独立估的，绕着环走一圈必须回到原点：尺度回到 1、旋转回到单位阵、平移回到 0。
+    # 回不到就说明其中一条是坏的——用"去掉它、靠剩下的走一圈"的对照指认，砍掉它
+    # 再看；最多砍 3 条，砍完还坏就照实报，不硬凑。
     cyc = loopgraph.cycle_check(edges)
     cycle_pruned = None
-    if cyc["ok"] is False and cyc.get("prune"):
+    pruned_rows = []
+    for _ in range(3):
+        if cyc["ok"] is not False or not cyc.get("prune"):
+            break
         pr = tuple(int(v) for v in cyc["prune"])
         w = cyc["worst"] or {}
-        log(f"  loop cycle {w.get('a')}-{w.get('b')}-{w.get('c')}: scale {w.get('scale_pct')}%, "
+        log(f"  loop cycle {w.get('nodes')}: scale {w.get('scale_pct')}%, "
             f"rot {w.get('rot_deg')} deg, trans {w.get('trans_pct')}% -> "
             f"dropping edge {pr[0]}<->{pr[1]}", level="warn")
         edges = [e for e in edges if (int(e["a"]), int(e["b"])) != pr]
         loop_edges = [e for e in edges if e.get("type") == "loop"]
-        cycle_pruned = {"edge": list(pr), "note": "removed after a failed cycle check"}
+        pruned_rows.append({"edge": list(pr), "because": w.get("nodes"),
+                            "scale_pct": w.get("scale_pct")})
         cyc = loopgraph.cycle_check(edges)
-    elif cyc["cycles"]:
+    if pruned_rows:
+        cycle_pruned = {"edges": pruned_rows,
+                        "note": "removed after failed cycle checks (best guess, not a proof)"}
+    if cyc["cycles"] and cyc["ok"]:
         w = cyc["worst"]
-        log(f"  loop cycle {w['a']}-{w['b']}-{w['c']}: scale {w['scale_pct']}%, "
-            f"rot {w['rot_deg']} deg, trans {w['trans_pct']}% (consistent)")
+        log(f"  loop cycles: {cyc['cycles']} (longest {w['len']} windows), worst "
+            f"{w['nodes']}: scale {w['scale_pct']}%, rot {w['rot_deg']} deg, "
+            f"trans {w['trans_pct']}% (consistent)")
+    elif cyc["ok"] is False:
+        w = cyc["worst"]
+        log(f"  loop cycles still open after pruning: {cyc['cycles']} cycles, worst "
+            f"{w['nodes']} scale {w['scale_pct']}% (reported, not hidden)", level="warn")
 
     # ---------------- 初始放置：第 0 块定义世界系，沿生成树传播
     adj: dict[int, list[dict]] = {i: [] for i in range(len(ok))}
