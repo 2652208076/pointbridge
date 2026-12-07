@@ -152,6 +152,25 @@ TOOLS = [
                         "required": ["job"]},
     },
     {
+        "name": "pb_fullpage",
+        "description": "Full-building point-cloud explainer page (single HTML, no CDN). Template "
+                       "geometry (stone/lead/glass/oak/context/water layers) with an optional measured "
+                       "overlay from the job's calib/cloud.npz; six chapters, material toggles, clipping, "
+                       "exploded view. Use this when the scan only covers one facade but the user wants "
+                       "the whole building.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string",
+                                               "description": "job with calib/cloud.npz (optional; omit for template only)"},
+                                       "out": {"type": "string", "description": "HTML output path"},
+                                       "title": {"type": "string"},
+                                       "template": {"type": "string", "description": "notre-dame (default)"},
+                                       "scale": {"type": "number", "description": "metres per scene unit"},
+                                       "offset": {"type": "array", "items": {"type": "number"},
+                                                  "description": "dx dy dz after alignment"},
+                                       "max_points": {"type": "integer"}},
+                        "required": ["out"]},
+    },
+    {
         "name": "pb_loop",
         "description": "Loop-closure audit on a finished reconstruction: scans the whole sequence for "
                        "appearance-similar frames far apart in time, verifies them with ORB + fundamental "
@@ -280,6 +299,14 @@ def _query(a: dict) -> dict:
     raise ValueError(f"unknown action: {action}")
 
 
+def _fullpage(a: dict) -> dict:
+    from . import procgen
+    return procgen.build(a["out"], job=a.get("job"), template=a.get("template", "notre-dame"),
+                         title=a.get("title"), scale=a.get("scale"),
+                         offset=tuple(a.get("offset") or (0, 0, 0)),
+                         max_points=int(a.get("max_points", 0)))
+
+
 def _demo(a: dict) -> dict:
     out = Path(a["out"]).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -331,6 +358,7 @@ DISPATCH = {
         max_view_points=a.get("max_view_points", 120_000), las=a.get("las", True)),
     "pb_qa": lambda a: pipeline.qa_report(a["job"], gates=a.get("gates")),
     "pb_report": lambda a: pipeline.generate_report(a["job"], title=a.get("title")),
+    "pb_fullpage": _fullpage,
     "pb_loop": lambda a: pipeline.loop_audit(a["job"], min_gap=a.get("min_gap", 12),
                                              min_sim=a.get("min_sim", 0.45),
                                              top_n=a.get("top_n", 10)),

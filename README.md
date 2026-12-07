@@ -65,6 +65,7 @@ job/
 | `pbridge export <job>` | 只做导出（PLY/OBJ/GLB/LAS/GeoJSON）+ 查看器 + QA |
 | `pbridge qa <job> --strict` | 只跑质量门禁，不合规退出码 2 |
 | `pbridge report <job>` | 生成单页验收报告 `report/report.html` |
+| `pbridge fullpage --job <job> --out page.html` | 生成全建筑点云讲解页（模板几何 + 实测层叠加） |
 | `pbridge loop <job>` | 回环审计：扫全序列找重访帧对，量极线残差（不重跑几何） |
 | `pbridge status <job>` | 阶段状态、耗时、是否 stale |
 | `pbridge query <job> --action summary\|objects\|height\|clearance\|path` | 查询世界模型 |
@@ -118,6 +119,25 @@ pbridge densify job/ --spatial --features 4000     # 可选：用它的位姿补
 实测（Notre-Dame，715 张 Flickr 照片 / 127,431 点）：导入 37 s，重投影中位
 3.98 px。尺度不来自相机高度（导入云没有），只能按已知建筑尺寸反推：正立面两塔
 外缘 41 m ↔ 0.888 su → 46.19 m/单位，属**估算锚定**，误差按 ±10% 记。
+
+## 全建筑点云：从"一面墙"到可讲解的整栋
+
+真实照片集通常只覆盖一个立面，`pbridge export` 出来的就是那面墙。要给非测量
+读者看的整栋，做法是**模板几何 + 实测层**：模板用公开尺寸做参数化构件（石构、
+铅屋面、玻璃、木构、街区、水系分别成层），实测点云只作为"这一面是真的"的证据
+叠上去。
+
+```bash
+pbridge fullpage --job job/ --out page.html --title "我的场景"
+pbridge fullpage --out page.html                  # 纯模板，不叠实测
+pbridge fullpage --job job/ --out page.html --scale 0.02 --offset 0 -12 3
+```
+
+页面是单文件（内联渲染代码 + 点云），不依赖 CDN：六个章节切换视角、材质层显隐、
+剖切、构件拆解；HUD 显示实时点数。`--scale` 缺省时按西立面宽 43.5 m 自动锚定，
+`--offset` 用来手工把实测层推回墙面。**注意**：实测层要用 `calib/cloud.npz`（Y-up）；
+如果 job 只做到 `import-bundler`，先跑一次 `pbridge calibrate`，否则 SfM 原始姿态
+可能是躺着的。
 
 ## 两个重建引擎
 

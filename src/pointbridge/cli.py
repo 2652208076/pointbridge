@@ -245,6 +245,18 @@ def build_parser() -> argparse.ArgumentParser:
     add_job_args(sp)
     sp.add_argument("--title")
 
+    # fullpage
+    sp = _sub("fullpage", help="full-building point cloud explainer (template + measured overlay)")
+    sp.add_argument("--template", default="notre-dame",
+                    help="template name (notre-dame)")
+    sp.add_argument("--job", help="optional job whose sparse cloud is overlaid on the facade")
+    sp.add_argument("--out", required=True, help="HTML output path")
+    sp.add_argument("--title")
+    sp.add_argument("--scale", type=float, help="metres per scene unit (default: fit to 43.5 m facade)")
+    sp.add_argument("--offset", type=float, nargs=3, default=(0.0, 0.0, 0.0),
+                    help="dx dy dz after alignment")
+    sp.add_argument("--max-points", type=int, default=0, help="thin the measured cloud (0 = keep all)")
+
     # loop
     sp = _sub("loop", help="loop-closure audit on an existing reconstruction")
     add_job_args(sp)
@@ -452,6 +464,15 @@ def main(argv: list[str] | None = None) -> int:
             r = pipeline.generate_report(args.job, title=args.title)
             _out(r, js, f"report {r['report']}\nverdict {r['verdict']}  "
                         f"({r['failed_checks']} gate(s) missed, {r['checks']} checks)")
+            return 0
+
+        if args.cmd == "fullpage":
+            from . import procgen
+            r = procgen.build(args.out, job=args.job, template=args.template,
+                              title=args.title, scale=args.scale,
+                              offset=tuple(args.offset), max_points=args.max_points)
+            _out(r, js, f"page  {r['out']}\n{r['points']} measured points, "
+                        f"{r['bytes'] / 1e6:.2f} MB, template {r['template']}")
             return 0
 
         if args.cmd == "loop":

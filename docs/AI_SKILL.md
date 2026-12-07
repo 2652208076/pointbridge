@@ -136,6 +136,21 @@ pbridge densify job/ --spatial --features 4000
 相机高度），尺度要么 `--scale` 显式给，要么按已知建筑尺寸反推并在报告里标"估算"。
 照片集的补点产量远低于视频（尺度差导致 NCC 失效），别把导入的 127k 当成补出来的。
 
+### I-2. 用户要"整栋 / 全部点云"的讲解页
+
+真实照片集只覆盖一个立面，SfM 不会凭空长出没拍的塔楼。不要用料块或网格冒充
+点云，也不要把一面墙硬说成整栋。正确做法是 `fullpage`：模板几何打底，实测层
+叠在立面上，页面上分开标注。
+
+```bash
+pbridge fullpage --job job/ --out page.html --title "我的场景"
+pbridge fullpage --out page.html          # 纯模板
+```
+
+- 实测层读 `calib/cloud.npz`；job 只到 `import-bundler` 时先 `pbridge calibrate`。
+- 页面会写明"模板是按公开尺寸做的程序化近似，不是实测扫描"，这句话不能删。
+- 用户要"更密"时用 `--max-points` 上调或 `--scale` 校正，不要把稀疏点云描述成扫描精度。
+
 ### H. 机器不够：先降档，再谈精度
 
 用户说"电脑卡 / 风扇狂转 / 内存不够 / 别占满"时，不要只会建议换机器——先调资源预算，再决定要不要补点：

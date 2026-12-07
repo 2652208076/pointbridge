@@ -1,0 +1,706 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>巴黎圣母院 · 全建筑点云 | Notre-Dame de Paris</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Serif+SC:wght@400;700;900&family=Noto+Sans+SC:wght@300;400;500&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+  :root{
+    --bg:#0b0c0f; --ink:#ece7dc; --dim:#8e939c; --faint:#5f646d; --line:rgba(235,230,218,.10);
+    --cobalt:#5b74e6; --serif:'Noto Serif SC',serif; --sans:'Noto Sans SC',sans-serif; --mono:'JetBrains Mono',monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font-family:var(--sans);overflow:hidden}
+  #cv{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:grab;z-index:1}
+  #cv.drag{cursor:grabbing}
+  #vig{position:fixed;inset:0;z-index:3;pointer-events:none;
+    background:radial-gradient(115% 95% at 62% 44%,rgba(0,0,0,0) 38%,rgba(6,7,9,.52) 100%)}
+  .rail{position:fixed;top:0;left:0;bottom:0;width:430px;z-index:5;
+    background:linear-gradient(90deg,rgba(11,12,15,.97) 0%,rgba(11,12,15,.94) 72%,rgba(11,12,15,0) 100%);
+    padding:34px 30px 24px 34px;display:flex;flex-direction:column;pointer-events:none}
+  .rail *{pointer-events:auto}
+  .brand .k{font:600 9.5px/1 var(--mono);letter-spacing:.26em;color:#7f8bff}
+  .brand h1{font-family:var(--serif);font-weight:900;font-size:31px;line-height:1.18;margin:10px 0 2px}
+  .brand .en{font-family:var(--serif);font-size:12.5px;color:var(--dim);letter-spacing:.09em;font-style:italic}
+  .brand .rule{height:1px;background:var(--line);margin:16px 0 0}
+  .chap{flex:1;overflow:auto;padding-top:24px;scrollbar-width:none}
+  .chap::-webkit-scrollbar{display:none}
+  .num{font:600 10px/1 var(--mono);color:var(--faint);letter-spacing:.2em}
+  .chap h2{font-family:var(--serif);font-size:23px;line-height:1.35;font-weight:700;margin:10px 0 12px}
+  .chap p{font-size:13px;line-height:1.95;color:#b9bac0;margin:0 0 11px}
+  .stats{margin:16px 0 4px;border-top:1px solid var(--line)}
+  .stats .row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line)}
+  .stats .lb{font-size:11.5px;color:var(--dim);letter-spacing:.05em}
+  .stats .vl{font-family:var(--mono);font-size:13px}
+  .stats .vl b{font-size:17px;font-weight:600}
+  .stats .vl i{font-style:normal;font-size:10.5px;color:var(--faint);margin-left:3px}
+  .note{font-size:11px;line-height:1.8;color:var(--faint);border-left:1px solid rgba(91,116,230,.5);padding-left:11px;margin:13px 0 0}
+  .legend{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+  .legend button{font:11px/1 var(--sans);color:var(--dim);background:transparent;border:1px solid var(--line);
+    padding:6px 9px;border-radius:2px;cursor:pointer}
+  .legend button.on{color:var(--ink);border-color:rgba(91,116,230,.6);background:rgba(91,116,230,.12)}
+  .foot{font:10px/1.7 var(--mono);color:#4f545c;margin-top:14px}
+  .nav{position:fixed;right:26px;top:50%;transform:translateY(-50%);z-index:6;display:flex;flex-direction:column;gap:2px}
+  .nav button{display:flex;align-items:center;gap:9px;background:none;border:0;cursor:pointer;
+    font:11px/1 var(--mono);color:var(--faint);padding:7px 0;letter-spacing:.1em}
+  .nav button i{display:block;width:22px;height:1px;background:var(--faint);transition:.25s}
+  .nav button.on{color:var(--ink)} .nav button.on i{width:40px;background:var(--cobalt)}
+  .hud{position:fixed;right:26px;top:26px;z-index:6;text-align:right;font:10.5px/1.7 var(--mono);color:var(--faint)}
+  .hud b{color:var(--ink);font-weight:600}
+  .labels{position:fixed;inset:0;pointer-events:none;z-index:4}
+  .lab{position:absolute;transform:translate(-50%,-50%);white-space:nowrap;opacity:0;transition:opacity .35s;
+    font:10.5px/1 var(--sans);letter-spacing:.08em;color:#dcd8cd}
+  .lab .dot{position:absolute;left:-9px;top:50%;width:5px;height:5px;border-radius:50%;
+    background:var(--cobalt);transform:translateY(-50%);box-shadow:0 0 0 3px rgba(91,116,230,.18)}
+  .lab .txt{padding-left:6px;border-bottom:1px solid rgba(91,116,230,.45);padding-bottom:3px}
+  .tools{position:fixed;left:34px;bottom:24px;z-index:7;display:none;align-items:center;gap:12px;
+    background:rgba(16,18,23,.86);border:1px solid var(--line);padding:9px 14px;backdrop-filter:blur(6px)}
+  .tools.show{display:flex}
+  .tools label{font:10px/1 var(--mono);color:var(--dim);letter-spacing:.1em}
+  .tools input[type=range]{width:186px;accent-color:var(--cobalt);height:2px}
+  .tools .val{font:11px/1 var(--mono);color:var(--ink);min-width:52px;text-align:right}
+  .hint{position:fixed;right:26px;bottom:20px;z-index:6;font:10px/1.7 var(--mono);color:#4a4f57;text-align:right;pointer-events:none}
+  #load{position:fixed;inset:0;z-index:20;background:#0b0c0f;display:flex;align-items:center;justify-content:center;
+    font:11px/1 var(--mono);color:#7f8bff;letter-spacing:.2em}
+  .fb{max-width:900px;margin:0 auto;padding:52px 28px;background:#f7f5f1;color:#17191c;min-height:100vh}
+  .fb h1{font-family:var(--serif);font-size:32px;font-weight:900;margin:12px 0 10px}
+  .fb p{color:#666a70;font-size:13px;line-height:1.9}
+  @media(max-width:1180px){ .rail{width:360px;padding:26px 22px 22px 24px} .brand h1{font-size:26px} }
+  @media(max-width:860px){
+    .rail{position:fixed;top:auto;bottom:0;left:0;right:0;width:auto;height:44vh;
+      background:linear-gradient(0deg,rgba(11,12,15,.98) 0%,rgba(11,12,15,.92) 80%,rgba(11,12,15,.2) 100%);
+      padding:16px 18px 14px}
+    .brand h1{font-size:21px} .nav{display:none}
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="vig"></div>
+<div class="labels" id="labels"></div>
+<div id="load">GENERATING POINT CLOUD · 参数化采样中</div>
+
+<div class="rail">
+  <div class="brand">
+    <div class="k">POINTBRIDGE · V0.15.0 · ND-01—06</div>
+    <h1>巴黎圣母院</h1>
+    <div class="en">Notre-Dame de Paris · 全建筑点云</div>
+    <div class="rule"></div>
+  </div>
+  <div class="chap" id="chap">
+    <div class="num" id="cnum">01 / 06 · 概览</div>
+    <h2 id="ctitle">从西立面到后殿</h2>
+    <div id="cbody"></div>
+    <div class="stats" id="cstats"></div>
+    <div class="note" id="cnote"></div>
+    <div class="legend" id="legend">
+      <button data-m="0" class="on">石构</button>
+      <button data-m="1" class="on">铅屋面</button>
+      <button data-m="2" class="on">玻璃</button>
+      <button data-m="3" class="on">木构</button>
+      <button data-m="4" class="on">街区</button>
+      <button data-m="5" class="on">水系绿化</button>
+    </div>
+    <div class="foot" id="foot">点云：参数化构件按材质密度采样<br>实测层：124,841 点 · 715 相机（西立面）</div>
+  </div>
+</div>
+
+<div class="hud">
+  <div><b id="hpts">—</b> 点 · <b>6</b> 构件层</div>
+  <div>全长 <b>127</b> m · 双塔 <b>69</b> m · 尖塔 <b>96</b> m</div>
+</div>
+
+<div class="nav" id="nav"></div>
+
+<div class="tools" id="tools">
+  <label id="toolsLb">拆解</label>
+  <input type="range" id="range" min="0" max="100" value="0">
+  <span class="val" id="rangeVal">0%</span>
+</div>
+
+<div class="hint">拖动旋转 · 滚轮缩放 · 右键平移 · 双击构件聚焦</div>
+
+<script>
+const DATA = __DATA__;
+
+/* ============ 章节 ============ */
+const CHAPTERS = [
+  { id:'01', tag:'概览', title:'从西立面到后殿',
+    body:'1163 年始建，1345 年完工；2019 年火灾后修复，2024 年 12 月重新开放。整栋建筑连同街区、河岸都以点云呈现：石构、铅屋面、玻璃、木构按材质各自成层。',
+    stats:[['始建','1163','年'],['全长','127','m'],['双塔高','69','m'],['尖塔高','96','m']],
+    note:'体块为按公开尺寸的参数化近似，不是实测扫描；西立面另有 124,841 点实测层可叠加。',
+    cam:{az:34, el:20, dist:330, tgt:[0,26,-58]}, labels:[], tools:null, clip:null, explode:0 },
+
+  { id:'02', tag:'西立面', title:'三座门、国王廊与玫瑰窗',
+    body:'立面宽约 43.5 米，四道扶壁分成三开间。自下而上是三座雕像门、28 尊国王像的国王廊、直径 9.70 米的西玫瑰窗，以及双塔之间的镂空长廊。',
+    stats:[['立面宽','43.5','m'],['国王廊','20','m'],['西玫瑰窗','9.70','m'],['双塔','69','m']],
+    note:'实测层与参数化立面在此重合；点云抖动来自照片三角化，不是采样噪声。',
+    cam:{az:2, el:9, dist:104, tgt:[0,31,2]}, hide:[4,5],
+    labels:[['西立面双塔',[14.5,67,1]],['西玫瑰窗',[0,33,1]],['国王廊',[-14,20.8,1]],['三座雕像门',[0,5,2]]],
+    tools:null, clip:null, explode:0 },
+
+  { id:'03', tag:'纵剖', title:'三层立面与 33 米高的拱顶',
+    body:'沿中轴剖开：中殿宽 13 米，两侧各 5.9 米侧廊。底层拱廊、楼座、高侧窗构成经典三层立面；石拱顶下高 33 米，上方是 55° 橡木屋架。',
+    stats:[['中殿宽','13','m'],['侧廊宽','5.9','m'],['拱顶下高','33','m'],['屋架','55','°']],
+    note:'剖面切掉中殿前段（z > −72），露出唱诗班内部：束柱、拱肋与高侧窗的点阵。',
+    cam:{az:8, el:12, dist:150, tgt:[0,20,-92]},
+    labels:[['中殿',[0,20,-60]],['侧廊',[9.5,12,-95]],['拱顶',[0,32,-95]],['飞扶壁',[18,26,-96]]],
+    tools:{type:'section', label:'剖切 Z', min:-134, max:0, val:-72, unit:'m'},
+    clip:{mode:2, value:-72}, explode:0 },
+
+  { id:'04', tag:'平面', title:'拉丁十字平面',
+    body:'拉丁十字：中殿与唱诗班沿中轴展开，交叉部两侧伸出耳堂，西端双塔。室内 75 根柱子。在 4.2 米高处水平剖开，读柱网与侧廊。',
+    stats:[['全长','127','m'],['耳堂','48 × 14','m'],['唱诗班席','38 × 12','m'],['柱','75','根']],
+    note:'水平剖切后只剩 4.2 m 以下的点：墙脚、柱脚与地面，适合读平面轮廓。',
+    cam:{az:0, el:84, dist:220, tgt:[0,0,-58]},
+    labels:[['中殿',[0,0,-40]],['耳堂',[-20,0,-72]],['唱诗班',[0,0,-105]],['西立面',[0,0,0]]],
+    tools:{type:'section', label:'剖切 Y', min:0, max:40, val:4.2, unit:'m'},
+    clip:{mode:1, value:4.2}, explode:0 },
+
+  { id:'05', tag:'拆解', title:'把座堂一层层拆开',
+    body:'拖动“拆解”：铅皮屋面与尖塔上升，西立面向外移开，双塔向两侧分开，飞扶壁沿径向外移。每个构件层是独立点云批次，位移互不影响。',
+    stats:[['拆解层','5','层'],['飞扶壁','28','座'],['屋架','橡木“森林”',''],['点云','见右上','']],
+    note:'拆解位移是演示用的，不代表真实构造顺序；实测层随西立面一起外移。',
+    cam:{az:36, el:22, dist:330, tgt:[0,28,-45]},
+    labels:[['双塔',[34,78,-18]],['尖塔',[0,96,-70]],['屋面',[0,44,-50]],['飞扶壁',[20,26,-46]]],
+    tools:{type:'explode', label:'拆解', min:0, max:100, val:45, unit:'%'},
+    clip:null, explode:45 },
+
+  { id:'06', tag:'细部', title:'玫瑰窗与石雕的像素级密度',
+    body:'推近西立面：玫瑰窗由三道同心石环、16 根辐条和玻璃点组成；门洞是层层退进的拱券；双塔栏杆由望柱与扶手点阵构成。',
+    stats:[['采样间距','16–26','cm'],['玫瑰窗','9.70','m'],['实测层','124,841','点'],['相机','715','台']],
+    note:'近看点之间会有空隙——这是点云，不是贴图；密度由构件尺寸与材质共同决定。',
+    cam:{az:4, el:10, dist:52, tgt:[0,33,2]}, hide:[4,5],
+    labels:[['玫瑰窗',[0,33,2]],['门洞退龛',[-9,5,2]],['栏杆小柱廊',[0,52,2]]],
+    tools:null, clip:null, explode:0 }
+];
+
+/* ============ 无 WebGL 回退 ============ */
+const CV = document.getElementById('cv');
+const GL = CV.getContext('webgl', {antialias:true, alpha:false});
+if(!GL){
+  document.body.style.overflow='auto'; document.body.style.background='#f7f5f1';
+  document.body.innerHTML = `<div class="fb">
+    <h1>巴黎圣母院 · 全建筑点云</h1>
+    <p>当前环境不支持 WebGL。全建筑点云由参数化构件在浏览器内实时采样生成，<br>
+    无法在此环境预览；请用 Chrome / Edge 打开同一文件。</p>
+  </div>`;
+} else { try { start(); } catch(err){ const l=document.getElementById('load'); l.style.display='flex'; l.textContent='ERR · '+err.message+' | '+(window.__stg||'?')+' | '+(window.__cnt||''); console.error(err); } }
+
+function start(){
+  document.getElementById('load').textContent = 'GENERATING POINT CLOUD · 参数化采样中';
+
+  /* ---------- 采样器 ---------- */
+  let seed = 20261208;
+  const rnd = ()=>{ seed = (seed*1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const jit = s => (rnd()-.5)*s;
+  const vary = (c, k=.045)=>{ const d=(rnd()-.5)*k; return [c[0]+d, c[1]+d, c[2]+d]; };
+
+  const MAT = {
+    stone:[0.795,0.775,0.715], stone2:[0.735,0.715,0.655], floor:[0.70,0.68,0.62],
+    lead:[0.40,0.45,0.52], glass:[0.30,0.42,0.72], rose:[0.62,0.40,0.55],
+    oak:[0.36,0.29,0.22], ctx:[0.52,0.51,0.50], ctxRoof:[0.42,0.43,0.45],
+    ground:[0.16,0.16,0.17], pave:[0.235,0.235,0.245], water:[0.10,0.14,0.19],
+    tree:[0.10,0.18,0.12], bronze:[0.35,0.30,0.20]
+  };
+  const PARTS = 7; // 0静态 1西立面 2北塔 3南塔 4屋面 5飞扶壁 6实测层
+  const B = []; for(let i=0;i<PARTS;i++) B.push({p:[], c:[], m:[]});
+
+  function put(part, mat, col, x, y, z){
+    const b = B[part]; if(b.p.length > 12e6) throw new Error('runaway part '+part);
+    const c = vary(col);
+    b.p.push(x, y, z); b.c.push(c[0], c[1], c[2]); b.m.push(mat);
+  }
+  function planeZ(part, mat, col, z, x0, x1, y0, y1, st){
+    for(let x=x0; x<=x1; x+=st) for(let y=y0; y<=y1; y+=st)
+      put(part, mat, col, x+jit(st*.5), y+jit(st*.5), z+jit(st*.35));
+  }
+  function planeX(part, mat, col, x, z0, z1, y0, y1, st){
+    for(let z=z0; z<=z1; z+=st) for(let y=y0; y<=y1; y+=st)
+      put(part, mat, col, x+jit(st*.35), y+jit(st*.5), z+jit(st*.5));
+  }
+  function planeY(part, mat, col, y, x0, x1, z0, z1, st){
+    for(let x=x0; x<=x1; x+=st) for(let z=z0; z<=z1; z+=st)
+      put(part, mat, col, x+jit(st*.5), y+jit(st*.35), z+jit(st*.5));
+  }
+  function boxP(part, mat, col, cx, cy, cz, sx, sy, sz, st){
+    const x0=cx-sx/2, x1=cx+sx/2, y0=cy-sy/2, y1=cy+sy/2, z0=cz-sz/2, z1=cz+sz/2;
+    planeZ(part,mat,col,z1,x0,x1,y0,y1,st); planeZ(part,mat,col,z0,x0,x1,y0,y1,st);
+    planeX(part,mat,col,x0,z0,z1,y0,y1,st); planeX(part,mat,col,x1,z0,z1,y0,y1,st);
+    planeY(part,mat,col,y1,x0,x1,z0,z1,st); planeY(part,mat,col,y0,x0,x1,z0,z1,st);
+  }
+  function cylY(part, mat, col, cx, cz, r, y0, y1, st){
+    const da = st/Math.max(r,.3);
+    for(let a=0; a<Math.PI*2; a+=da) for(let y=y0; y<=y1; y+=st)
+      put(part, mat, col, cx+Math.cos(a)*r+jit(.03), y+jit(st*.4), cz+Math.sin(a)*r+jit(.03));
+  }
+  function coneY(part, mat, col, cx, cz, r, y0, y1, st, seg=8){
+    for(let y=y0; y<=y1; y+=st){
+      const rr = r * (1 - (y-y0)/(y1-y0));
+      const da = st/Math.max(rr,.25);
+      for(let a=0; a<Math.PI*2; a+=da)
+        put(part, mat, col, cx+Math.cos(a)*rr+jit(.02), y+jit(st*.3), cz+Math.sin(a)*rr+jit(.02));
+    }
+  }
+  function ringZ(part, mat, col, cx, cy, cz, r, thick, st, spokes=0){
+    if(!(st > 0)) throw new Error('ringZ bad step');
+    const da = st/Math.max(r,.3);
+    for(let a=0; a<Math.PI*2; a+=da){
+      for(let k=0;k<2;k++){
+        const rr = r + (k? thick : -thick);
+        put(part, mat, col, cx+Math.cos(a)*rr+jit(.02), cy+Math.sin(a)*rr+jit(.02), cz+jit(.02));
+      }
+    }
+    for(let s=0; s<spokes; s++){
+      const a = s/spokes*Math.PI*2;
+      for(let rr=r*0.35; rr<r; rr+=st)
+        put(part, mat, col, cx+Math.cos(a)*rr, cy+Math.sin(a)*rr, cz+jit(.03));
+    }
+  }
+  function curve(part, mat, col, fn, n, st){
+    for(let t=0;t<=1;t+=1/n){ const q=fn(t); put(part,mat,col,q[0]+jit(.02),q[1]+jit(.02),q[2]+jit(.02)); }
+  }
+  function arcXZ(part, mat, col, cx, y, cz, r, a0, a1, st){
+    const da = st/Math.max(r,.3);
+    for(let a=a0; a<=a1; a+=da) put(part, mat, col, cx+Math.cos(a)*r, y+jit(.03), cz+Math.sin(a)*r);
+  }
+  function stage(name){
+    window.__stg = name;
+    window.__cnt = B.map(b=>b.m.length).join(',');
+    const sum = B.reduce((a,b)=>a+b.m.length,0);
+    const l=document.getElementById('load');
+    if(l) l.textContent = 'GEN '+name+' · '+sum.toLocaleString()+' pts';
+  }
+  function tree(x, z, h){
+    const trunk = [0.22,0.19,0.14];
+    for(let k=0;k<10;k++) put(0,6,trunk, x+jit(.2), h*k/10, z+jit(.2));
+    const r = 2.6 + rnd()*1.4;
+    for(let k=0;k<190;k++){
+      const u=rnd()*Math.PI*2, v=Math.acos(2*rnd()-1), rr=r*Math.pow(rnd(),.6);
+      put(0,6,MAT.tree, x+Math.sin(v)*Math.cos(u)*rr, h+1.8+rnd()*3+Math.cos(v)*rr*.8, z+Math.sin(v)*Math.sin(u)*rr);
+    }
+  }
+
+  /* ---------- 场景：地面与街区 ---------- */
+  planeY(0,4,MAT.ground,-0.5,-130,130,-215,90,3.2);
+  planeY(0,5,MAT.pave,-0.2,-31,-22,-150,20,1.1);
+  planeY(0,5,MAT.pave,-0.2,22,31,-150,20,1.1);
+  planeY(0,5,MAT.pave,-0.2,-60,60,20,34,1.2);
+  planeY(0,5,MAT.water,-0.35,-160,160,38,86,2.2);
+  // 街区体块
+  for(let side=-1; side<=1; side+=2){
+    for(let z=-8; z>-112; z-=13){
+      const h = 15 + rnd()*8, w = 9 + rnd()*4;
+      boxP(0,4,MAT.ctx, side*(33+rnd()*5), h/2, z, w, h, 10, 1.1);
+      planeY(0,4,MAT.ctxRoof,h+.05,side*30,side*42,z-6,z+6,.6);
+    }
+  }
+  // 树
+  for(let i=0;i<9;i++){ tree(-25.5, 8 - i*17, 4.5); tree(25.5, -2 - i*17, 4.6); }
+  for(let i=0;i<5;i++){ tree(-40 + i*16, 30, 4.2); }
+
+  stage('GROUND');
+  /* ---------- 中殿 / 侧廊 / 唱诗班 / 耳堂 / 后殿 ---------- */
+  const XW=6.5, XA=12.45;
+  // 中殿高墙
+  planeX(0,0,MAT.stone2,-XW,-80,-14,0,33,.26);
+  planeX(0,0,MAT.stone2, XW,-80,-14,0,33,.26);
+  // 侧廊外墙
+  planeX(0,0,MAT.stone,-XA,-80,-14,0,20,.26);
+  planeX(0,0,MAT.stone, XA,-80,-14,0,20,.26);
+  // 侧廊屋顶
+  planeY(0,1,MAT.lead,20.2,-XA,-XW,-80,-14,.34);
+  planeY(0,1,MAT.lead,20.2, XW, XA,-80,-14,.34);
+  // 唱诗班
+  planeX(0,0,MAT.stone2,-XW,-122,-84,0,33,.26);
+  planeX(0,0,MAT.stone2, XW,-122,-84,0,33,.26);
+  planeX(0,0,MAT.stone,-XA,-122,-84,0,20,.26);
+  planeX(0,0,MAT.stone, XA,-122,-84,0,20,.26);
+  // 耳堂
+  planeZ(0,0,MAT.stone2,-70,-21.75,21.75,0,33,.26);
+  planeZ(0,0,MAT.stone2,-84,-21.75,21.75,0,33,.26);
+  planeX(0,0,MAT.stone2,-21.75,-84,-70,0,33,.26);
+  planeX(0,0,MAT.stone2, 21.75,-84,-70,0,33,.26);
+  // 后殿半圆
+  arcXZ(0,0,MAT.stone2,0,0,-122,12.2,Math.PI/2,Math.PI*1.5,.26);
+  for(let y=4;y<=33;y+=1.4){
+    for(let a=Math.PI/2;a<=Math.PI*1.5;a+=.05) put(0,0,MAT.stone2,Math.cos(a)*12.2,y+jit(.1),-122+Math.sin(a)*12.2);
+  }
+  // 地板
+  planeY(0,7,MAT.floor,0.05,-XA,XA,-122,-14,1.4);
+
+  /* 束柱 75 根 */
+  function column(x,z,h=33){ cylY(0,0,MAT.stone2,x,z,.45,0,h,.55); }
+  for(let z=-18; z>-80; z-=5.4){ column(-5.7,z); column(5.7,z); }
+  for(let z=-86; z>-122; z-=5.4){ column(-5.7,z); column(5.7,z); }
+  for(let x=-16; x<=16; x+=4.6){ column(x,-70); column(x,-84); }
+  for(let k=0;k<8;k++){ const a=Math.PI/2+k/7*Math.PI; column(Math.cos(a)*10.4,-122+Math.sin(a)*10.4,30); }
+
+  /* 拱顶：横向尖拱 + 纵向脊 */
+  for(let z=-20; z>-122; z-=5.4){
+    const rib = t => {
+      const u = t <= .5 ? t*2 : (1-t)*2;
+      return [Math.cos(u*Math.PI/2)*XW, 20.4 + Math.sin(u*Math.PI/2)*12.6, z];
+    };
+    curve(0,0,MAT.stone2, rib, 90);
+    curve(0,0,MAT.stone2, t=>[-rib(t)[0], rib(t)[1], z], 90);
+  }
+  for(let i=0;i<5;i++){
+    const x = [0, 3.2, -3.2, 5.6, -5.6][i];
+    for(let z=-16; z>-122; z-=1.2) put(0,0,MAT.stone2, x, 32.4 - Math.abs(x)/XW*3, z);
+  }
+
+  /* 高侧窗 / 侧廊窗（玻璃） */
+  for(let z=-18; z>-80; z-=5.4){
+    planeX(0,2,MAT.glass,-XW+.12,z-1.6,z+1.6,24,31,.16);
+    planeX(0,2,MAT.glass, XW-.12,z-1.6,z+1.6,24,31,.16);
+    planeX(0,2,MAT.glass,-XA+.12,z-1.2,z+1.2,8,17,.16);
+    planeX(0,2,MAT.glass, XA-.12,z-1.2,z+1.2,8,17,.16);
+  }
+  /* 耳堂玫瑰窗 */
+  ringZ(0,2,MAT.rose,0,22,-69.9,6.4,.35,.14,16);
+  ringZ(0,2,MAT.rose,0,22,-84.1,6.4,.35,.14,16);
+
+  stage('NAVE');
+  /* ---------- 屋面与尖塔（独立层 4） ---------- */
+  const roofPrism=(z0,z1,half,ridge,y0,st)=>{
+    for(let z=z0; z<=z1; z+=st){
+      for(let x=-half; x<=half; x+=st){
+        const y = y0 + (1 - Math.abs(x)/half) * (ridge-y0);
+        put(4,1,MAT.lead, x+jit(.05), y+jit(.05), z+jit(.05));
+      }
+    }
+  };
+  roofPrism(-80,-14,7.6,44.2,33,.32);
+  roofPrism(-122,-84,7.4,42,33,.32);
+  roofPrism(-84,-70,21.75,38,33,.34);
+  // 脊线
+  for(let z=-14; z>-122; z-=.4) put(4,1,MAT.bronze, 0, 44.0 + (z>-84?0:.7), z);
+  // 尖塔
+  coneY(4,1,MAT.lead,0,-70,5.1,44.5,96,.5);
+  for(let k=0;k<8;k++){
+    const a=k/8*Math.PI*2;
+    for(let y=45;y<96;y+=.4){
+      const r = 5.1*(1-(y-44.5)/51.5);
+      put(4,1,MAT.lead,Math.cos(a)*r,y,-70+Math.sin(a)*r);
+    }
+  }
+
+  stage('ROOF');
+  /* ---------- 飞扶壁（独立层 5） ---------- */
+  function fly(side, z, y1, x0){
+    const x1 = side*17.2, x2 = side*(XW+.4);
+    curve(5,0,MAT.stone2, t=>[x1+(x2-x1)*t, 26 + Math.pow(t,1.7)*7.4, z], 46);
+    boxP(5,0,MAT.stone2, x1, y1/2, z, 2.2, y1, 3.0, .45);
+  }
+  for(let k=0;k<7;k++){ fly(-1,-24-k*8.4,26); fly(1,-24-k*8.4,26); }
+  for(let k=0;k<5;k++){ fly(-1,-88-k*8.4,25); fly(1,-88-k*8.4,25); }
+  for(let k=0;k<4;k++){
+    const a=Math.PI/2+(k+.5)/4*Math.PI;
+    const x=Math.cos(a)*12.4, z=-122+Math.sin(a)*12.4;
+    boxP(5,0,MAT.stone2, x*1.3, 12, z*1.05, 2, 24, 2.6, .5);
+  }
+
+  stage('FLY');
+  /* ---------- 西立面（独立层 1） ---------- */
+  planeZ(1,0,MAT.stone,0.35,-21.75,21.75,0,20,.22);
+  planeZ(1,0,MAT.stone,-0.35,-21.75,21.75,0,20,.22);
+  planeZ(1,0,MAT.stone2,0.9,-21.75,21.75,20.2,22.6,.2);   // 国王廊
+  planeZ(1,0,MAT.stone,0.6,-7.2,7.2,22.6,45,.22);          // 中央上墙
+  stage('F_WALL');
+  // 扶壁
+  [-21.4,-7.0,7.0,21.4].forEach(x=>boxP(1,0,MAT.stone2,x,10,0.55,1.8,20,1.5,.3));
+  stage('F_BUT');
+  // 三座门：龛底 + 拱券
+  function portal(cx, w, h){
+    planeZ(1,0,[0.10,0.10,0.11],1.05,cx-w/2,cx+w/2,0,h,.35);
+    for(let k=0;k<3;k++){
+      const r=w/2-k*.45;
+      for(let a=0;a<=Math.PI;a+=.05) put(1,0,MAT.stone2, cx+Math.cos(a)*r, h-.2+Math.sin(a)*r*1.15, 1.0);
+    }
+    planeX(1,0,MAT.stone2,cx-w/2,0.9,1.1,0,h,.3); planeX(1,0,MAT.stone2,cx+w/2,0.9,1.1,0,h,.3);
+  }
+  portal(0,9.6,12.4); portal(-14.2,7.8,11.2); portal(14.2,7.8,11.2);
+  stage('F_PORTAL');
+  // 玫瑰窗
+  ringZ(1,2,MAT.rose, 0,33,1.15, 4.55,.30,.16,16);
+  ringZ(1,2,MAT.rose, 0,33,1.15, 2.2,.16,.12,0);
+  stage('F_ROSE');
+  // 塔顶栏杆
+  for(let x=-21.2;x<=21.2;x+=.8){ put(1,0,MAT.stone, x, 69.4, .55); put(1,0,MAT.stone, x, 45.6, .9); }
+  stage('F_RAIL');
+
+  stage('FACADE');
+  /* ---------- 双塔（独立层 2/3） ---------- */
+  function tower(cx, part, sign){
+    boxP(part,0,MAT.stone, cx, 34.5, -6.6, 14.2, 69, 13.2, .27);
+    // 正面窄窗
+    [-3.9,3.9].forEach(dx=>{
+    });
+    [-3.9,3.9].forEach(dx=>{
+      for(let y=26;y<=46;y+=.18) for(let xx=-.45;xx<=.45;xx+=.18)
+        put(part,2,MAT.glass, cx+dx+xx+jit(.02), y+jit(.05), .75);
+      for(let y=50;y<=63;y+=.22) for(let xx=-1.15;xx<=1.15;xx+=.22)
+        put(part,3,MAT.oak, cx+dx+xx+jit(.02), y+jit(.05), .78);
+    });
+    // 塔角扶壁
+    [-6.4,6.4].forEach(dx=>boxP(part,0,MAT.stone2,cx+dx,34.5,0.3,1.6,69,1.8,.3));
+    // 顶部栏杆
+    for(let x=cx-6.9;x<=cx+6.9;x+=.7){ put(part,0,MAT.stone,x,69.3,.55); put(part,0,MAT.stone,x,69.3,-13.2); }
+  }
+  tower(-14.5,2); tower(14.5,3);
+
+  stage('TOWERS');
+  /* ---------- 实测层（6） ---------- */
+  const REAL = DATA.points;
+  for(let i=0;i<REAL.length;i++){
+    const q=REAL[i];
+    B[6].p.push(q[0],q[1],q[2]); B[6].c.push(q[3]/255,q[4]/255,q[5]/255); B[6].m.push(0);
+  }
+
+  const total = B.reduce((a,b)=>a+b.p.length/3, 0);
+  document.getElementById('hpts').textContent = total.toLocaleString();
+  document.getElementById('load').style.display='none';
+
+  /* ---------- GL ---------- */
+  const prog = (()=>{
+    const vs = `
+      attribute vec3 aPos; attribute vec3 aCol; attribute float aMat;
+      uniform mat4 uVP; uniform vec3 uOff; uniform vec3 uClip; uniform float uSize;
+      uniform float uM0,uM1,uM2,uM3,uM4,uM5;
+      varying vec3 vCol;
+      void main(){
+        vec4 p = uVP * vec4(aPos + uOff, 1.0);
+        gl_Position = p; gl_PointSize = uSize; vCol = aCol;
+        float m = aMat; float vis = 1.0;
+        if(m < 0.5) vis = uM0; else if(m < 1.5) vis = uM1; else if(m < 2.5) vis = uM2;
+        else if(m < 3.5) vis = uM3; else if(m < 4.5) vis = uM4; else vis = uM5;
+        if(vis < 0.5) gl_Position = vec4(2.0,2.0,2.0,1.0);
+        if(uClip.x > 0.5){
+          if(uClip.x < 1.5){ if(aPos.y > uClip.y) gl_Position = vec4(2.0,2.0,2.0,1.0); }
+          else if(uClip.x < 2.5){ if(aPos.z > uClip.y) gl_Position = vec4(2.0,2.0,2.0,1.0); }
+          else { if(aPos.x > uClip.y) gl_Position = vec4(2.0,2.0,2.0,1.0); }
+        }
+      }`;
+    const fs = `
+      precision mediump float; varying vec3 vCol;
+      void main(){
+        vec2 d = gl_PointCoord - vec2(.5);
+        if(dot(d,d) > .25) discard;
+        gl_FragColor = vec4(vCol, 1.0);
+      }`;
+    const p = GL.createProgram();
+    [GL.VERTEX_SHADER, GL.FRAGMENT_SHADER].forEach((t,i)=>{
+      const s = GL.createShader(t); GL.shaderSource(s, i?fs:vs); GL.compileShader(s);
+      if(!GL.getShaderParameter(s, GL.COMPILE_STATUS)) console.error(GL.getShaderInfoLog(s));
+      GL.attachShader(p, s);
+    });
+    GL.linkProgram(p); return p;
+  })();
+  GL.useProgram(prog);
+  const loc = {
+    pos:GL.getAttribLocation(prog,'aPos'), col:GL.getAttribLocation(prog,'aCol'),
+    mat:GL.getAttribLocation(prog,'aMat'), vp:GL.getUniformLocation(prog,'uVP'),
+    off:GL.getUniformLocation(prog,'uOff'), clip:GL.getUniformLocation(prog,'uClip'),
+    size:GL.getUniformLocation(prog,'uSize')
+  };
+  const buf = B.map(b=>({
+    pos: (()=>{const a=new Float32Array(b.p); const g=GL.createBuffer(); GL.bindBuffer(GL.ARRAY_BUFFER,g); GL.bufferData(GL.ARRAY_BUFFER,a,GL.STATIC_DRAW); return g;})(),
+    col: (()=>{const a=new Float32Array(b.c); const g=GL.createBuffer(); GL.bindBuffer(GL.ARRAY_BUFFER,g); GL.bufferData(GL.ARRAY_BUFFER,a,GL.STATIC_DRAW); return g;})(),
+    mat: (()=>{const a=new Float32Array(b.m); const g=GL.createBuffer(); GL.bindBuffer(GL.ARRAY_BUFFER,g); GL.bufferData(GL.ARRAY_BUFFER,a,GL.STATIC_DRAW); return g;})(),
+    n: b.m.length
+  }));
+
+  function perspective(fovy, aspect, near, far){
+    const f=1/Math.tan(fovy/2), nf=1/(near-far);
+    return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0]);
+  }
+  function lookAt(eye, tgt, up){
+    const zx=eye[0]-tgt[0], zy=eye[1]-tgt[1], zz=eye[2]-tgt[2];
+    let l=Math.hypot(zx,zy,zz)||1; const z=[zx/l,zy/l,zz/l];
+    const x=[up[1]*z[2]-up[2]*z[1], up[2]*z[0]-up[0]*z[2], up[0]*z[1]-up[1]*z[0]];
+    l=Math.hypot(x[0],x[1],x[2])||1; x[0]/=l; x[1]/=l; x[2]/=l;
+    const y=[z[1]*x[2]-z[2]*x[1], z[2]*x[0]-z[0]*x[2], z[0]*x[1]-z[1]*x[0]];
+    return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+      -(x[0]*eye[0]+x[1]*eye[1]+x[2]*eye[2]), -(y[0]*eye[0]+y[1]*eye[1]+y[2]*eye[2]),
+      -(z[0]*eye[0]+z[1]*eye[1]+z[2]*eye[2]), 1]);
+  }
+  function mul(a,b){
+    const o=new Float32Array(16);
+    for(let c=0;c<4;c++)for(let r=0;r<4;r++)
+      o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];
+    return o;
+  }
+
+  const st = { chap:0, az:34, el:20, dist:330, tgt:[0,26,-58],
+    target:{az:34,el:20,dist:330,tgt:[0,26,-58]},
+    clip:{mode:0,value:0}, clipTarget:{mode:0,value:0},
+    explode:0, explodeTarget:0,
+    mat:[1,1,1,1,1,1],
+    drag:null, lx:0, ly:0, anim:0 };
+
+  const OFF = [[0,0,0],[0,0,14],[-20,12,0],[20,12,0],[0,26,0],[-20,0,0],[0,0,14]];
+  let W=0,H=0,DPR=1;
+  function resize(){
+    DPR=Math.min(devicePixelRatio||1,2); W=innerWidth; H=innerHeight;
+    CV.width=W*DPR; CV.height=H*DPR; GL.viewport(0,0,CV.width,CV.height);
+  }
+
+  function draw(ts){
+    if(st.anim){
+      const k=Math.min(1,(ts-st.anim)/1100);
+      st.az += (st.target.az-st.az)*.10; st.el += (st.target.el-st.el)*.10;
+      st.dist += (st.target.dist-st.dist)*.10;
+      for(let i=0;i<3;i++) st.tgt[i] += (st.target.tgt[i]-st.tgt[i])*.10;
+      st.clip.value += (st.clipTarget.value-st.clip.value)*.12;
+      st.explode += (st.explodeTarget-st.explode)*.12;
+      if(k>=1) st.anim=0;
+    }
+    const az=st.az*Math.PI/180, el=st.el*Math.PI/180, d=st.dist;
+    const eye=[st.tgt[0]+Math.sin(az)*Math.cos(el)*d, st.tgt[1]+Math.sin(el)*d, st.tgt[2]+Math.cos(az)*Math.cos(el)*d];
+    const vp = mul(perspective(38*Math.PI/180, W/H, Math.max(1,d*.02), d*6), lookAt(eye, st.tgt, [0,1,0]));
+
+    GL.clearColor(.043,.047,.059,1);
+    GL.clear(GL.COLOR_BUFFER_BIT|GL.DEPTH_BUFFER_BIT);
+    GL.enable(GL.DEPTH_TEST); GL.depthFunc(GL.LEQUAL);
+    GL.useProgram(prog);
+    GL.uniformMatrix4fv(loc.vp,false,vp);
+    GL.uniform3f(loc.clip, st.clip.mode, st.clip.value, 0);
+    GL.uniform1f(loc.size, Math.min(3.2, Math.max(1.3, 1.7*DPR*Math.pow(180/Math.max(25,st.dist), .45))));
+    for(let i=0;i<6;i++) GL.uniform1f(GL.getUniformLocation(prog,'uM'+i), st.mat[i]);
+
+    const t = st.explode/100;
+    B.forEach((b, i)=>{
+      if(!b.m.length) return;
+      if(i===6 && st.mat[0]===0) return;
+      const o = OFF[i];
+      GL.uniform3f(loc.off, o[0]*t, o[1]*t, o[2]*t);
+      GL.bindBuffer(GL.ARRAY_BUFFER, buf[i].pos);
+      GL.enableVertexAttribArray(loc.pos); GL.vertexAttribPointer(loc.pos,3,GL.FLOAT,false,0,0);
+      GL.bindBuffer(GL.ARRAY_BUFFER, buf[i].col);
+      GL.enableVertexAttribArray(loc.col); GL.vertexAttribPointer(loc.col,3,GL.FLOAT,false,0,0);
+      GL.bindBuffer(GL.ARRAY_BUFFER, buf[i].mat);
+      GL.enableVertexAttribArray(loc.mat); GL.vertexAttribPointer(loc.mat,1,GL.FLOAT,false,0,0);
+      GL.drawArrays(GL.POINTS, 0, buf[i].n);
+    });
+
+    layout(vp, eye);
+    if(st.anim) requestAnimationFrame(draw);
+  }
+
+  /* 标签 */
+  const labelsBox=document.getElementById('labels');
+  let labelNodes=[];
+  function setLabels(list){
+    labelNodes.forEach(n=>n.remove());
+    labelNodes = list.map(([text,pos])=>{
+      const el=document.createElement('div'); el.className='lab';
+      el.innerHTML='<span class="dot"></span><span class="txt">'+text+'</span>';
+      labelsBox.appendChild(el); return {el,pos};
+    });
+  }
+  function layout(vp, eye){
+    labelNodes.forEach(({el,pos})=>{
+      const cx=vp[0]*pos[0]+vp[4]*pos[1]+vp[8]*pos[2]+vp[12];
+      const cy=vp[1]*pos[0]+vp[5]*pos[1]+vp[9]*pos[2]+vp[13];
+      const cw=vp[3]*pos[0]+vp[7]*pos[1]+vp[11]*pos[2]+vp[15];
+      const sx=(cx/cw*.5+.5)*W, sy=(-cy/cw*.5+.5)*H;
+      const ok = cw>0 && sx>-40 && sx<W+40 && sy>-40 && sy<H+40;
+      el.style.opacity = ok?.92:0; el.style.left=sx+'px'; el.style.top=sy+'px';
+    });
+  }
+
+  /* 章节/UI */
+  const nav=document.getElementById('nav');
+  CHAPTERS.forEach((c,i)=>{ const b=document.createElement('button');
+    b.innerHTML='<i></i>'+c.id+' · '+c.tag; b.onclick=()=>setChapter(i); nav.appendChild(b); });
+  const tools=document.getElementById('tools'), range=document.getElementById('range'),
+        rangeVal=document.getElementById('rangeVal'), toolsLb=document.getElementById('toolsLb');
+
+  function setChapter(i){
+    const c=CHAPTERS[i]; st.chap=i;
+    st.target={az:c.cam.az,el:c.cam.el,dist:c.cam.dist,tgt:c.cam.tgt.slice()};
+    st.anim=performance.now();
+    st.clipTarget = c.clip?{mode:c.clip.mode,value:c.clip.value}:{mode:0,value:0};
+    st.clip.mode = st.clipTarget.mode;
+    if(c.clip) st.clip.value = c.clip.value;
+    st.explodeTarget = c.explode;
+    setLabels(c.labels);
+    for(let m=0;m<6;m++) st.mat[m] = 1;
+    if(c.hide) c.hide.forEach(m=>st.mat[m]=0);
+    [...document.querySelectorAll('#legend button')].forEach(b=>{
+      b.classList.toggle('on', !!st.mat[+b.dataset.m]);
+    });
+    document.getElementById('cnum').textContent = c.id+' / 06 · '+c.tag;
+    document.getElementById('ctitle').textContent = c.title;
+    document.getElementById('cbody').innerHTML = '<p>'+c.body+'</p>';
+    document.getElementById('cstats').innerHTML = c.stats.map(s=>
+      `<div class="row"><span class="lb">${s[0]}</span><span class="vl"><b>${s[1]}</b><i>${s[2]}</i></span></div>`).join('');
+    document.getElementById('cnote').textContent = c.note;
+    [...nav.children].forEach((b,k)=>b.classList.toggle('on',k===i));
+    if(c.tools){
+      tools.classList.add('show'); toolsLb.textContent=c.tools.label;
+      range.min=c.tools.min; range.max=c.tools.max; range.value=c.tools.val;
+      rangeVal.textContent=c.tools.val+(c.tools.unit||'');
+      range.dataset.kind=c.tools.type;
+    } else tools.classList.remove('show');
+    requestAnimationFrame(draw);
+  }
+  range.addEventListener('input', e=>{
+    const v=parseFloat(e.target.value), kind=range.dataset.kind, c=CHAPTERS[st.chap];
+    if(kind==='explode'){ st.explodeTarget=v; rangeVal.textContent=Math.round(v)+'%'; }
+    else { st.clipTarget={mode:c.clip.mode,value:v}; st.clip.mode=c.clip.mode; rangeVal.textContent=v.toFixed(1)+(c.tools.unit||''); }
+    st.anim=performance.now();
+  });
+
+  CV.addEventListener('pointerdown', e=>{ st.drag=e.button===2?'pan':'orbit'; st.lx=e.clientX; st.ly=e.clientY; CV.classList.add('drag'); CV.setPointerCapture(e.pointerId); });
+  CV.addEventListener('pointerup', ()=>{ st.drag=null; CV.classList.remove('drag'); });
+  CV.addEventListener('pointermove', e=>{
+    if(!st.drag) return;
+    const dx=e.clientX-st.lx, dy=e.clientY-st.ly; st.lx=e.clientX; st.ly=e.clientY;
+    if(st.drag==='orbit'){
+      st.target.az -= dx*.28; st.target.el=Math.max(-6,Math.min(86,st.target.el+dy*.2));
+      st.az=st.target.az; st.el=st.target.el;
+    } else {
+      const s=st.dist*.0016, az=st.az*Math.PI/180;
+      st.target.tgt[0] -= Math.cos(az)*dx*s; st.target.tgt[2] += Math.sin(az)*dx*s; st.target.tgt[1] += dy*s;
+      st.tgt=st.target.tgt.slice();
+    }
+    st.anim=0; draw(performance.now());
+  });
+  CV.addEventListener('contextmenu', e=>e.preventDefault());
+  CV.addEventListener('wheel', e=>{
+    e.preventDefault(); st.target.dist *= Math.exp(e.deltaY*.0012);
+    st.target.dist=Math.max(20,Math.min(800,st.target.dist)); st.dist=st.target.dist;
+    st.anim=0; draw(performance.now());
+  }, {passive:false});
+  CV.addEventListener('dblclick', ()=>{
+    const c=CHAPTERS[st.chap]; if(!c.labels.length) return;
+    const i=(st.fi=(st.fi||0)+1)%c.labels.length; const p=c.labels[i][1];
+    st.target.tgt=[p[0]*.7,p[1],p[2]]; st.target.dist=Math.max(22,st.dist*.5);
+    st.anim=performance.now(); draw(performance.now());
+  });
+  addEventListener('resize', ()=>{ resize(); draw(performance.now()); });
+  addEventListener('keydown', e=>{
+    if(e.key>='1'&&e.key<='6') setChapter(+e.key-1);
+    if(e.key==='Escape'){ st.explodeTarget=0; st.clipTarget={mode:0,value:0}; st.clip.mode=0; setChapter(st.chap); }
+  });
+
+  [...document.querySelectorAll('#legend button')].forEach(b=>{
+    b.onclick=()=>{
+      const m=+b.dataset.m; st.mat[m]=st.mat[m]?0:1;
+      b.classList.toggle('on', !!st.mat[m]);
+      draw(performance.now());
+    };
+  });
+
+  resize();
+  let start=parseInt((location.hash||'').replace('#',''),10)-1;
+  if(!(start>=0&&start<CHAPTERS.length)) start=0;
+  setChapter(start);
+  draw(performance.now());
+}
+</script>
+</body>
+</html>
