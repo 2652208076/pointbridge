@@ -35,39 +35,64 @@ def estimate_gravity(cameras: list[dict]) -> np.ndarray:
 def find_ground(P: np.ndarray, up_hint: np.ndarray, diag: float, cam_centers: np.ndarray):
     """Largest horizontal plane that every camera stands above.
 
-    Repeated RANSAC peels off candidate planes; a candidate must have a normal
-    close to gravity and keep (almost) the whole trajectory above it, which
-    rejects tabletops and ceilings.
+    Sparse SfM clouds are thin: a blind RANSAC peel spends its iterations on
+    walls and drops the floor entirely (seen on the 120-frame benchmark). So we
+    seed candidates from the *low* end of the height distribution -- the floor
+    is by definition the horizontal support everything stands on -- then refine
+    each seed by a least-squares fit and score it on the whole cloud.
     """
-    thresh = max(0.004 * diag, 1e-6)
-    remaining = P.copy()
-    candidates = []
-    for seed in range(4):
-        n, d, _ = ransac_plane(remaining, thresh, iters=300, seed=seed, min_inliers=20)
-        if n is None or len(remaining) < 30:
-            break
+    thresh = max(0.01 * diag, 1e-6)
+    h = P @ up_hint
+    cands: list[tuple] = []
+    for pct in (1.0, 3.0, 5.0, 8.0, 12.0):
+        h0 = float(np.percentile(h, pct))
+        seed = P[np.abs(h - h0) < 0.02 * diag]
+        if len(seed) < 30:
+            continue
+        cen = seed.mean(0)
+        u, s, vt = np.linalg.svd(seed - cen, full_matrices=False)
+        n = vt[2]
         if n @ up_hint < 0:
-            n, d = -n, -d
-        align = float(n @ up_hint)
+            n = -n
+        d = float(n @ cen)
+        if float(n @ up_hint) < np.cos(np.radians(35)):
+            continue
         mask = np.abs(P @ n - d) < thresh
+        if mask.sum() < 30:
+            continue
         heights = cam_centers @ n - d
-        above = float(np.mean(heights > 0.02 * diag))
-        if align >= np.cos(np.radians(35)) and above >= 0.8:
-            candidates.append((float(mask.sum()), n, d, mask))
-        keep = np.linalg.norm(remaining @ n - d) > thresh
-        remaining = remaining[keep]
-        if len(remaining) < 30:
-            break
-    if not candidates:
+        if float(np.mean(heights > 0.02 * diag)) < 0.8:
+            continue
+        # 用平面内点重拟合一次法向，压低薄板拟合的抖动
+        inl = P[mask]
+        cen2 = inl.mean(0)
+        _, _, vt2 = np.linalg.svd(inl - cen2, full_matrices=False)
+        n2 = vt2[2]
+        if n2 @ up_hint < 0:
+            n2 = -n2
+        if float(n2 @ up_hint) < np.cos(np.radians(30)):
+            continue
+        n, d = n2, float(n2 @ cen2)
+        mask = np.abs(P @ n - d) < thresh
+        rms = float(np.sqrt(np.mean((inl @ n - d) ** 2))) if len(inl) else 9.9
+        cand = (int(mask.sum()), n, d, mask, rms)
+        cands.append(cand)
+    if not cands:
         return None, None, None
-    candidates.sort(key=lambda c: -c[0])
-    _, n, d, mask = candidates[0]
-    return n, d, mask
+    # 地板是"所有相机的支撑面"，不是点数最多的水平面：桌面、矮柜同样水平且
+    # 点数可能更多。所以在够格的候选里取最低的那个——门槛用绝对点数而不是
+    # 相对最大值，否则稀疏地板会被密集桌面直接压掉。
+    top = max(c[0] for c in cands)
+    floor_line = max(60, 0.15 * top)
+    strong = [c for c in cands if c[0] >= floor_line]
+    best = min(strong, key=lambda c: c[2])
+    return best[1], best[2], best[3]
 
 
 def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | None = None,
               scale: float | None = None, up_axis: str = "auto",
-              refine_ground: bool = True) -> dict:
+              refine_ground: bool = True, ref_distance: float | None = None,
+              ref_points: list[float] | None = None) -> dict:
     P = points.astype(np.float64)
     diag = float(np.linalg.norm(P.max(0) - P.min(0))) or 1.0
     cam_centers = np.array([c["center"] for c in cameras], float)
@@ -126,8 +151,19 @@ def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | No
 
     # scale
     h_units = float(np.median([c["center"][2] for c in cams1]))
+    ref_span = None
+    if ref_points is not None:
+        if len(ref_points) != 6:
+            raise ValueError("ref_points needs 6 numbers: x1,y1,z1,x2,y2,z2")
+        p1, p2 = np.asarray(ref_points[:3], float), np.asarray(ref_points[3:], float)
+        ref_span = float(np.linalg.norm(p2 - p1))
     if scale is not None:
         s, source = float(scale), "explicit"
+    elif ref_distance is not None and ref_span:
+        # 用户在点云上量的一段真实长度（门宽、桌长、地面标记间距）
+        s, source = float(ref_distance) / ref_span, "reference-distance"
+        log(f"scale from reference span: {ref_span:.3f} su = {ref_distance:.3f} m "
+            f"(x{s:.4f})")
     elif cam_height is not None and h_units > 0 and plane_ok:
         # a camera height is only a scale anchor when the plane it is measured
         # against is a real floor; with a guessed floor the ratio is circular
@@ -185,6 +221,8 @@ def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | No
             "camera_height_m": round(float(cam_height), 3) if cam_height else None,
             "camera_height_median": round(float(np.median(heights)), 4),
             "camera_height_spread": round(float(np.std(heights)), 4),
+            "reference_distance_m": round(float(ref_distance), 4) if ref_distance else None,
+            "reference_span_units": round(float(ref_span), 4) if ref_span else None,
             "anchored": source != "uncalibrated",
         },
         "transform": {"rotation": np.round(R_align @ R_extra, 8).tolist(),

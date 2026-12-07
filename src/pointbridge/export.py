@@ -151,6 +151,88 @@ def write_glb_mesh(path: Path, verts: np.ndarray, faces: np.ndarray,
     return _glb(path, verts, colors, faces.ravel(), mode=4)
 
 
+def write_las(path: Path, points: np.ndarray, colors: np.ndarray | None = None,
+              *, scale_factor: float = 0.001, system_id: str = "pointbridge",
+              software: str = "PointBridge") -> Path:
+    """LAS 1.2 / point format 2 (XYZ + RGB)：CAD/GIS 通用的点云交换格式。
+
+    CloudCompare / QGIS / Revit / 点云后处理软件都能直接打开，不用再让
+    对方去装 PLY 插件。104/105 字节处的格式号与记录长度按 spec 写死，
+    scale 0.001 m 让 10 km 范围内的 int32 量化不溢出。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    P = np.asarray(points, float)
+    n = len(P)
+    off = P.min(0)
+    sc = float(scale_factor)
+    ixyz = np.round((P - off) / sc).astype(np.int32)
+    lo = P.min(0)
+    hi = P.max(0)
+    now = __import__("datetime").datetime.utcnow()
+    header = bytearray(227)
+    header[0:4] = b"LASF"
+    struct.pack_into("<H", header, 4, 0)              # file source id
+    struct.pack_into("<H", header, 6, 0)              # global encoding
+    header[24] = 1                                    # version major
+    header[25] = 2                                    # version minor
+    header[26:58] = system_id.encode("ascii", "replace")[:32].ljust(32)
+    header[58:90] = software.encode("ascii", "replace")[:32].ljust(32)
+    struct.pack_into("<H", header, 90, max(1, now.timetuple().tm_yday))
+    struct.pack_into("<H", header, 92, now.year)
+    struct.pack_into("<H", header, 94, 227)           # header size
+    struct.pack_into("<I", header, 96, 227)           # offset to point data
+    struct.pack_into("<I", header, 100, 0)            # number of VLRs
+    header[104] = 2                                   # point data format id
+    struct.pack_into("<H", header, 105, 26)           # point data record length
+    struct.pack_into("<I", header, 107, n)            # legacy point count
+    struct.pack_into("<I", header, 111, n)            # points by return 1
+    struct.pack_into("<ddd", header, 131, sc, sc, sc)
+    struct.pack_into("<ddd", header, 155, float(off[0]), float(off[1]), float(off[2]))
+    struct.pack_into("<dddddd", header, 179, float(hi[0]), float(lo[0]),
+                     float(hi[1]), float(lo[1]), float(hi[2]), float(lo[2]))
+
+    rgb = colors.astype(np.uint16) * 257 if colors is not None else np.zeros((n, 3), np.uint16)
+    rec = np.zeros(n, dtype=[("x", "<i4"), ("y", "<i4"), ("z", "<i4"), ("intensity", "<u2"),
+                             ("flags", "u1"), ("cls", "u1"), ("scan", "i1"),
+                             ("user", "u1"), ("psid", "<u2"),
+                             ("red", "<u2"), ("green", "<u2"), ("blue", "<u2")])
+    rec["x"], rec["y"], rec["z"] = ixyz[:, 0], ixyz[:, 1], ixyz[:, 2]
+    rec["flags"] = 9                                  # return 1 of 1, scan direction +
+    rec["cls"] = 0
+    rec["red"], rec["green"], rec["blue"] = rgb[:, 0], rgb[:, 1], rgb[:, 2]
+    with open(path, "wb") as f:
+        f.write(bytes(header))
+        f.write(rec.tobytes())
+    return path
+
+
+def point_stats(P: np.ndarray, floor_area: float | None = None) -> dict:
+    """工程验收用的点云统计：范围、密度、每平米点数。"""
+    P = np.asarray(P, float)
+    if len(P) == 0:
+        return {"points": 0}
+    lo, hi = P.min(0), P.max(0)
+    ext = hi - lo
+    area = float(floor_area) if floor_area else float(ext[0] * ext[1]) or 1.0
+    return {"points": int(len(P)),
+            "extent_m": [round(float(v), 3) for v in ext],
+            "bbox_volume_m3": round(float(np.prod(ext)), 3),
+            "floor_area_m2": round(area, 3),
+            "density_ppm2": int(round(len(P) / max(area, 1e-6))),
+            "density_pm3": int(round(len(P) / max(float(np.prod(ext)), 1e-6)))}
+
+
+def write_per_frame_csv(path: Path, rows: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    head = ["frame", "file", "centre_x", "centre_y", "centre_z", "points",
+            "median_reproj_px", "p90_reproj_px"]
+    lines = [",".join(head)]
+    for r in rows:
+        lines.append(",".join(str(r.get(k, "")) for k in head))
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
 def write_geojson(path: Path, plan: dict) -> Path:
     poly = plan.get("polygon") or []
     ring = list(poly) + ([poly[0]] if poly else [])

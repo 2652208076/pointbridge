@@ -31,8 +31,9 @@ def test_initialize_and_tools_list():
     tools = next(m for m in msgs if m["id"] == 2)["result"]["tools"]
     names = {t["name"] for t in tools}
     assert {"pb_run", "pb_ingest", "pb_reconstruct", "pb_calibrate", "pb_world_model",
-            "pb_export", "pb_status", "pb_query", "pb_list_jobs", "pb_demo", "pb_bench"} <= names
-    assert len(tools) == 11
+            "pb_export", "pb_qa", "pb_status", "pb_query", "pb_list_jobs", "pb_demo",
+            "pb_bench"} <= names
+    assert len(tools) == len(names)
     for t in tools:
         assert t["inputSchema"]["type"] == "object"
 

@@ -45,6 +45,12 @@ TOOLS = [
                 "scale": {"type": "number", "description": "metres per scene-unit override"},
                 "voxel": {"type": "number", "description": "occupancy voxel size in metres (default 0.06)"},
                 "densify": {"type": "boolean", "description": "extra guided triangulation pass (default true)"},
+                "chunk": {"type": "integer",
+                          "description": "split long videos into overlapping windows of N keyframes; 0 = single pass (default 0)"},
+                "chunk_overlap": {"type": "integer", "description": "overlap between windows (default 18)"},
+                "ref_distance": {"type": "number", "description": "known real length in metres between ref_points"},
+                "ref_points": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
+                               "description": "x1,y1,z1,x2,y2,z2 in the aligned cloud"},
                 "engine": {"type": "string", "enum": ["auto", "native", "colmap"],
                            "description": "reconstruction backend; auto = COLMAP if pycolmap is installed"},
             },
@@ -64,12 +70,16 @@ TOOLS = [
     {
         "name": "pb_reconstruct",
         "description": "Stage 2. Structure from motion: pycolmap/COLMAP with bundle adjustment when "
-                       "available, otherwise the built-in ORB + PnP engine. Returns point/camera "
-                       "counts and median reprojection error.",
+                       "available, otherwise the built-in ORB + PnP engine. `chunk`>0 splits long "
+                       "videos into overlapping windows and merges them by similarity. Returns "
+                       "point/camera counts and median reprojection error.",
         "inputSchema": {"type": "object",
                         "properties": {"job": {"type": "string"}, "nfeatures": {"type": "integer"},
                                        "window": {"type": "integer"}, "densify": {"type": "boolean"},
                                        "max_points": {"type": "integer"},
+                                       "chunk": {"type": "integer"},
+                                       "chunk_overlap": {"type": "integer"},
+                                       "dense_features": {"type": "integer"},
                                        "engine": {"type": "string",
                                                   "enum": ["auto", "native", "colmap"]}},
                         "required": ["job"]},
@@ -77,12 +87,16 @@ TOOLS = [
     {
         "name": "pb_calibrate",
         "description": "Stage 3. Gravity/ground alignment, origin at the floor under the trajectory, and "
-                       "metric scale from cam_height or an explicit scale factor. Output frame is Z-up, "
+                       "metric scale from cam_height, an explicit scale factor, or a measured "
+                       "reference distance (ref_points + ref_distance). Output frame is Z-up, "
                        "Y-forward, X-right.",
         "inputSchema": {"type": "object",
                         "properties": {"job": {"type": "string"},
                                        "cam_height": {"type": "number"},
                                        "scale": {"type": "number"},
+                                       "ref_distance": {"type": "number"},
+                                       "ref_points": {"type": "array", "items": {"type": "number"},
+                                                      "minItems": 6, "maxItems": 6},
                                        "up_axis": {"type": "string", "enum": ["auto", "x", "y", "z"]},
                                        "refine_ground": {"type": "boolean"}},
                         "required": ["job"]},
@@ -99,12 +113,24 @@ TOOLS = [
     },
     {
         "name": "pb_export",
-        "description": "Stage 5. Writes PLY/OBJ/GLB (points + marching-cubes mesh), GeoJSON floor plan, "
-                       "objects CSV, a dependency-free WebGL viewer HTML, and the QA report.",
+        "description": "Stage 5. Writes PLY/OBJ/GLB (points + marching-cubes mesh), LAS 1.2 (CAD/GIS), "
+                       "GeoJSON floor plan, objects CSV, per-frame residual CSV, a dependency-free "
+                       "WebGL viewer HTML, and the QA report.",
         "inputSchema": {"type": "object",
                         "properties": {"job": {"type": "string"}, "title": {"type": "string"},
-                                       "mesh": {"type": "boolean"},
+                                       "mesh": {"type": "boolean"}, "las": {"type": "boolean"},
                                        "max_view_points": {"type": "integer"}},
+                        "required": ["job"]},
+    },
+    {
+        "name": "pb_qa",
+        "description": "Engineering acceptance gates: registration ratio, reprojection percentiles, "
+                       "point density per m2, worst frame, ground verification, scale anchor. "
+                       "Returns pass/warn/fail plus the raw checks; override thresholds via gates.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"},
+                                       "gates": {"type": "object",
+                                                 "description": "threshold overrides, e.g. {\"min_density_ppm2\": 300}"}},
                         "required": ["job"]},
     },
     {
@@ -165,6 +191,8 @@ def _run_all(a: dict) -> dict:
                         scale=a.get("scale"), voxel=a.get("voxel", 0.06),
                         densify=a.get("densify", True),
                         cluster_eps=a.get("cluster_eps", 0.22),
+                        chunk=a.get("chunk", 0), chunk_overlap=a.get("chunk_overlap", 18),
+                        ref_distance=a.get("ref_distance"), ref_points=a.get("ref_points"),
                         engine=a.get("engine", "auto"))
 
 
@@ -222,16 +250,20 @@ DISPATCH = {
     "pb_reconstruct": lambda a: pipeline.reconstruct(
         a["job"], nfeatures=a.get("nfeatures", 4000), window=a.get("window", 6),
         densify=a.get("densify", True), max_points=a.get("max_points", 200_000),
-        engine=a.get("engine", "auto")),
+        engine=a.get("engine", "auto"), chunk=a.get("chunk", 0),
+        chunk_overlap=a.get("chunk_overlap", 18),
+        dense_features=a.get("dense_features", 6000)),
     "pb_calibrate": lambda a: pipeline.calibrate(
         a["job"], cam_height=a.get("cam_height"), scale=a.get("scale"),
-        up_axis=a.get("up_axis", "auto"), refine_ground=a.get("refine_ground", True)),
+        up_axis=a.get("up_axis", "auto"), refine_ground=a.get("refine_ground", True),
+        ref_distance=a.get("ref_distance"), ref_points=a.get("ref_points")),
     "pb_world_model": lambda a: pipeline.world_model(
         a["job"], voxel=a.get("voxel", 0.06), cluster_eps=a.get("cluster_eps", 0.22),
         min_object_points=a.get("min_object_points", 40)),
     "pb_export": lambda a: pipeline.export(
         a["job"], title=a.get("title"), mesh=a.get("mesh", True),
-        max_view_points=a.get("max_view_points", 120_000)),
+        max_view_points=a.get("max_view_points", 120_000), las=a.get("las", True)),
+    "pb_qa": lambda a: pipeline.qa_report(a["job"], gates=a.get("gates")),
     "pb_status": lambda a: pipeline.status(a["job"]),
     "pb_query": _query,
     "pb_list_jobs": _jobs,

@@ -85,8 +85,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--fov-h", type=float, default=65.0, help="horizontal FOV in degrees")
     sp.add_argument("--cam-height", type=float, help="camera height above floor (m) -> metric scale")
     sp.add_argument("--scale", type=float, help="metres per scene unit")
+    sp.add_argument("--ref-distance", type=float, help="known real length (m) between --ref-points")
+    sp.add_argument("--ref-points", type=float, nargs=6,
+                    help="x1 y1 z1 x2 y2 z2 in the aligned cloud (scene units)")
     sp.add_argument("--voxel", type=float, default=0.06)
-    sp.add_argument("--no-densify", action="store_true")
+    sp.add_argument("--no-densify", action="store_true",
+                    help="skip the CPU semi-dense pass")
+    sp.add_argument("--no-clean", action="store_true",
+                    help="skip outlier cleaning (radial envelope + SOR + error tail)")
+    sp.add_argument("--clean-envelope", type=float, default=2.2,
+                    help="keep points within this multiple of the camera-trajectory span")
+    sp.add_argument("--clean-sigma", type=float, default=3.0,
+                    help="SOR threshold in robust sigmas")
+    sp.add_argument("--chunk", type=int, default=0,
+                    help="split long videos into overlapping windows of N keyframes (0 = off)")
+    sp.add_argument("--chunk-overlap", type=int, default=18)
     sp.add_argument("--cluster-eps", type=float, default=0.22)
     sp.add_argument("--title")
     sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto",
@@ -109,14 +122,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--nfeatures", type=int, default=4000)
     sp.add_argument("--window", type=int, default=6)
     sp.add_argument("--no-densify", action="store_true")
+    sp.add_argument("--dense-features", type=int, default=6000)
     sp.add_argument("--max-points", type=int, default=200_000)
     sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto")
+    sp.add_argument("--chunk", type=int, default=0)
+    sp.add_argument("--chunk-overlap", type=int, default=18)
+    sp.add_argument("--no-clean", action="store_true")
+    sp.add_argument("--clean-envelope", type=float, default=2.2)
+    sp.add_argument("--clean-sigma", type=float, default=3.0)
 
     # calibrate
     sp = sub.add_parser("calibrate", help="stage 3: gravity / origin / scale")
     add_job_args(sp)
     sp.add_argument("--cam-height", type=float)
     sp.add_argument("--scale", type=float)
+    sp.add_argument("--ref-distance", type=float)
+    sp.add_argument("--ref-points", type=float, nargs=6)
     sp.add_argument("--up-axis", choices=["auto", "x", "y", "z"], default="auto")
     sp.add_argument("--no-refine-ground", action="store_true")
 
@@ -128,11 +149,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--min-object-points", type=int, default=40)
 
     # export
-    sp = sub.add_parser("export", help="stage 5: PLY/OBJ/GLB/GeoJSON/viewer/QA")
+    sp = sub.add_parser("export", help="stage 5: PLY/OBJ/GLB/LAS/GeoJSON/viewer/QA")
     add_job_args(sp)
     sp.add_argument("--title")
     sp.add_argument("--no-mesh", action="store_true")
+    sp.add_argument("--no-las", action="store_true")
     sp.add_argument("--max-view-points", type=int, default=120_000)
+
+    # qa
+    sp = sub.add_parser("qa", help="re-run the quality gates (exit 2 on fail with --strict)")
+    add_job_args(sp)
+    sp.add_argument("--strict", action="store_true")
+    sp.add_argument("--gate", action="append", default=[],
+                    help="override a threshold, e.g. --gate min_density_ppm2=300")
 
     # status
     sp = sub.add_parser("status", help="manifest / stage state")
@@ -199,7 +228,9 @@ def main(argv: list[str] | None = None) -> int:
             s = pipeline.run(args.video, job_dir, fps=args.fps, max_frames=args.max_frames,
                              proc_max_dim=args.proc_max_dim, fov_h=args.fov_h,
                              cam_height=args.cam_height, scale=args.scale,
+                             ref_distance=args.ref_distance, ref_points=args.ref_points,
                              voxel=args.voxel, densify=not args.no_densify,
+                             chunk=args.chunk, chunk_overlap=args.chunk_overlap,
                              cluster_eps=args.cluster_eps, title=args.title,
                              engine=args.engine)
             _out(s, js, _fmt_run(s))
@@ -215,7 +246,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "reconstruct":
             r = pipeline.reconstruct(args.job, nfeatures=args.nfeatures, window=args.window,
                                       densify=not args.no_densify, max_points=args.max_points,
-                                      engine=args.engine)
+                                      engine=args.engine, chunk=args.chunk,
+                                      chunk_overlap=args.chunk_overlap,
+                                      dense_features=args.dense_features)
             _out(r, js, f"points {r['points']}  cameras {r['cameras']}  "
                         f"median reproj {r['median_reproj_px']} px  "
                         f"registered {r['registered_ratio'] * 100:.0f}%")
@@ -224,7 +257,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "calibrate":
             r = pipeline.calibrate(args.job, cam_height=args.cam_height, scale=args.scale,
                                     up_axis=args.up_axis,
-                                    refine_ground=not args.no_refine_ground)
+                                    refine_ground=not args.no_refine_ground,
+                                    ref_distance=args.ref_distance,
+                                    ref_points=args.ref_points)
             txt = (f"scale {r['scale']['source']} (x{r['scale']['factor']})  "
                    f"units {r['frame']['units']}\n"
                    f"ground {r['gravity']['ground_inliers']} inliers, rms {r['gravity']['ground_rms']} m, "
@@ -243,9 +278,26 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "export":
             r = pipeline.export(args.job, title=args.title, mesh=not args.no_mesh,
-                                 max_view_points=args.max_view_points)
-            _out(r, js, "\n".join(f"{k:<10} {v}" for k, v in r["files"].items()) +
-                        f"\nqa {r['qa']['verdict']}")
+                                 max_view_points=args.max_view_points, las=not args.no_las)
+            _out(r, js, "\n".join(f"{k:<14} {v}" for k, v in r["files"].items()) +
+                        f"\nqa {r['qa']['verdict']}  |  {r['stats'].get('density_ppm2')} points/m2")
+            return 0
+
+        if args.cmd == "qa":
+            gates = {}
+            for kv in args.gate:
+                if "=" not in kv:
+                    raise SystemExit(f"--gate expects name=value, got {kv!r}")
+                k, v = kv.split("=", 1)
+                gates[k.strip()] = float(v)
+            qa = pipeline.qa_report(args.job, gates=gates)
+            txt = (f"verdict {qa['verdict'].upper()}  ({qa['failed_checks']} gate(s) missed)\n" +
+                   "\n".join(f"  {'ok  ' if c['ok'] else 'FAIL'} {c['check']:<24} {c['value']}"
+                             for c in qa["checks"]))
+            _out(qa, js, txt)
+            if args.strict and qa["verdict"] != "pass":
+                log(f"strict mode: verdict {qa['verdict']} -> exit 2", level="err")
+                return 2
             return 0
 
         if args.cmd == "status":

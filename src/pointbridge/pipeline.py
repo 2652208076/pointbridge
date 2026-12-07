@@ -12,12 +12,14 @@ outputs stale.
 """
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
 import numpy as np
 
 from . import calibrate as calib_mod
+from . import chunked, clean, dense
 from . import export as exp
 from . import cloud, engine_colmap, slam, viewer, videoio, world
 from .cloud import core_bounds
@@ -127,7 +129,9 @@ def _require(job: Path, stage: str) -> None:
 def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                 densify: bool = True, max_points: int = 200_000,
                 engine: str = "auto", min_parallax_deg: float = 1.0,
-                max_point_error_px: float = 3.0) -> dict:
+                max_point_error_px: float = 3.0, chunk: int = 0, chunk_overlap: int = 18,
+                dense_features: int = 6000, clean_cloud: bool = True,
+                clean_envelope: float = 2.2, clean_sigma: float = 3.0) -> dict:
     job = Path(job).expanduser().resolve()
     _require(job, "ingest")
     meta = jload(job / "stage1_ingest.json")
@@ -136,10 +140,35 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
     eng = engine
     if eng == "auto":
         eng = "colmap" if engine_colmap.available() else "native"
+    n_frames = len(meta["frames"])
+    use_chunk = bool(chunk) and n_frames > chunk
     _stage(job, "reconstruct", {"nfeatures": nfeatures, "window": window,
                                 "densify": densify, "max_points": max_points,
-                                "engine": eng, "engine_requested": engine})
-    if eng == "colmap":
+                                "engine": eng, "engine_requested": engine,
+                                "chunk": chunk if use_chunk else 0,
+                                "chunk_overlap": chunk_overlap})
+
+    if use_chunk:
+        # 每块单独一个 COLMAP 工作目录，避免互相覆盖数据库
+        counter = {"k": 0}
+
+        def piece(sub_frames, frames_dir, Kx, **kw):
+            counter["k"] += 1
+            sub = job / "colmap" / f"chunk{counter['k']:02d}"
+            # 分块内强制顺序匹配：块内帧是时间连续的，穷举配对 O(n^2) 在
+            # 60 帧以上的块里会拖到分钟级，而顺序匹配的 12 帧重叠已经足够
+            return engine_colmap.reconstruct(sub_frames, frames_dir, Kx, sub,
+                                             exhaustive=False)
+
+        engine_fn = piece if eng == "colmap" else None
+        if eng == "colmap" and not engine_colmap.available():
+            raise RuntimeError("engine=colmap requested but pycolmap is not importable")
+        out = chunked.reconstruct(meta["frames"], job / "frames", K, chunk=chunk,
+                                  overlap=chunk_overlap, engine=eng,
+                                  engine_fn=engine_fn, nfeatures=nfeatures,
+                                  window=window, densify=densify)
+        eng = out["stats"]["engine"]
+    elif eng == "colmap":
         try:
             out = engine_colmap.reconstruct(meta["frames"], job / "frames", K, job / "colmap")
         except Exception as e:
@@ -150,9 +179,33 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
     else:
         out = slam.reconstruct(meta["frames"], job / "frames", K, nfeatures=nfeatures,
                                window=window, densify=densify)
+
     P, C = out["points"], out["colors"]
     n_raw = len(P)
+    if densify:
+        # CPU 半稠密补点：稀疏骨架之外再三角化一批经过光度/第三视图复核的点
+        d = dense.densify(meta["frames"], job / "frames", K, out["cameras"],
+                          np.asarray(out["points"], float), np.asarray(out["colors"], np.uint8),
+                          features=dense_features)
+        if len(d["points"]):
+            P = np.vstack([np.asarray(P, float), d["points"]])
+            C = np.vstack([np.asarray(C, np.uint8), d["colors"]])
+            out = {**out,
+                   "points": P, "colors": C,
+                   "errors": np.concatenate([np.asarray(out["errors"], float), d["errors"]]),
+                   "track_len": np.concatenate([np.asarray(out["track_len"], np.int32),
+                                                d["track_len"]]),
+                   "obs_pid": np.concatenate([np.asarray(out["obs_pid"], np.int64),
+                                              d["obs_pid"].astype(np.int64) + n_raw]),
+                   "obs_frame": np.concatenate([np.asarray(out["obs_frame"], np.int32),
+                                               d["obs_frame"]])}
+            out["stats"]["dense_added"] = int(len(d["points"]))
+            out["stats"]["dense_stats"] = d["stats"]
+            log(f"dense pass: +{len(d['points'])} points -> {len(P)} total")
     centers = {int(c["frame"]): np.asarray(c["center"], float) for c in out["cameras"]}
+    if os.environ.get("PB_DEBUG"):
+        log(f"arrays: P={len(P)} C={len(C)} E={len(out['errors'])} "
+            f"T={len(out['track_len'])} OP={len(out['obs_pid'])} OF={len(out['obs_frame'])}")
     keep = cloud.parallax_filter(P, out["obs_pid"], out["obs_frame"], centers,
                                  min_deg=min_parallax_deg,
                                  max_error=max_point_error_px,
@@ -160,15 +213,26 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
     if keep.sum() < 50:
         log("parallax filter rejected almost everything; keeping the unfiltered cloud",
             level="warn")
-        keep = np.ones(n_raw, bool)
+        keep = np.ones(len(P), bool)
     raw_pid = np.asarray(out["obs_pid"], np.int64)
-    obs_keep = keep[raw_pid]
-    remap = np.full(n_raw, -1, np.int64)
+    remap = np.full(len(P), -1, np.int64)
     remap[keep] = np.arange(int(keep.sum()), dtype=np.int64)
     P, C = P[keep], C[keep]
-    errs, tracks = out["errors"][keep], out["track_len"][keep]
-    obs_pid, obs_frame = remap[raw_pid[obs_keep]], \
-        np.asarray(out["obs_frame"], np.int64)[obs_keep]
+    errs, tracks = np.asarray(out["errors"], float)[keep], np.asarray(out["track_len"], np.int32)[keep]
+    # 观测索引统一重映射：被过滤掉的点，其观测直接作废（-1），一次判定而不是两次
+    new_pid = remap[raw_pid] if len(raw_pid) else np.zeros(0, np.int64)
+    valid = new_pid >= 0
+    obs_pid = new_pid[valid]
+    obs_frame = np.asarray(out["obs_frame"], np.int64)[valid]
+    if os.environ.get("PB_DEBUG"):
+        log(f"obs: {len(raw_pid)} -> {len(obs_pid)} valid, points {len(P)} (dropped obs "
+            f"{int((~valid).sum())})")
+    clean_diag = None
+    if clean_cloud:
+        # 鬼点不改变重投影误差，却会把包围盒/地面面积/密度全带偏，交付前必须清
+        P, C, errs, tracks, obs_pid, obs_frame, clean_diag = clean.clean(
+            P, C, errs, tracks, obs_pid, obs_frame, out["cameras"],
+            envelope=clean_envelope, sor_sigma=clean_sigma)
     exp.write_ply(job / "sparse" / "points.ply", P, C)
     jdump(job / "sparse" / "cameras.json", {"cameras": out["cameras"]})
     np.savez_compressed(job / "sparse" / "sparse.npz", points=P, colors=C,
@@ -180,6 +244,8 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
     st["parallax_rejected"] = int(n_raw - len(P))
     st["points"] = int(len(P))
     st["mean_track_len"] = float(tracks.mean()) if len(tracks) else 0.0
+    if clean_diag:
+        st["clean"] = clean_diag
     jdump(job / "sparse" / "engine.json", {"engine": eng, "requested": engine,
                                            "stats": {k: st[k] for k in
                                                      ("median", "registered", "points",
@@ -196,16 +262,19 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
 
 def calibrate(job: str | Path, *, cam_height: float | None = None,
               scale: float | None = None, up_axis: str = "auto",
-              refine_ground: bool = True) -> dict:
+              refine_ground: bool = True, ref_distance: float | None = None,
+              ref_points: list[float] | None = None) -> dict:
     job = Path(job).expanduser().resolve()
     _require(job, "reconstruct")
     sp = np.load(job / "sparse" / "sparse.npz", allow_pickle=False)
     cams = jload(job / "sparse" / "cameras.json")["cameras"]
     t = Timer()
     _stage(job, "calibrate", {"cam_height": cam_height, "scale": scale,
-                              "up_axis": up_axis, "refine_ground": refine_ground})
+                              "up_axis": up_axis, "refine_ground": refine_ground,
+                              "ref_distance": ref_distance, "ref_points": ref_points})
     cal = calib_mod.calibrate(sp["points"], cams, cam_height=cam_height, scale=scale,
-                              up_axis=up_axis, refine_ground=refine_ground)
+                              up_axis=up_axis, refine_ground=refine_ground,
+                              ref_distance=ref_distance, ref_points=ref_points)
     jdump(job / "calib" / "calibration.json", cal["report"])
     jdump(job / "calib" / "cameras.json", {"cameras": cal["cameras"]})
     np.savez_compressed(job / "calib" / "cloud.npz",
@@ -271,20 +340,24 @@ def world_model(job: str | Path, *, voxel: float = 0.06, cluster_eps: float = 0.
 
 
 def export(job: str | Path, *, title: str | None = None, max_view_points: int = 120_000,
-           mesh: bool = True) -> dict:
+           mesh: bool = True, las: bool = True) -> dict:
     job = Path(job).expanduser().resolve()
     _require(job, "world_model")
     model = jload(job / "world" / "world.json")
     pts = np.load(job / "world" / "points.npz", allow_pickle=False)
     occ = np.load(job / "world" / "occupancy.npz", allow_pickle=False)
     cams = jload(job / "calib" / "cameras.json")["cameras"]
+    sp = np.load(job / "sparse" / "sparse.npz", allow_pickle=False)
     P, C = pts["points"].astype(float), pts["colors"]
     t = Timer()
-    _stage(job, "export", {"title": title, "mesh": mesh})
+    _stage(job, "export", {"title": title, "mesh": mesh, "las": las})
 
     files = {"ply": str(exp.write_ply(job / "export" / "scene.ply", P, C))}
     files["obj"] = str(exp.write_obj(job / "export" / "scene.obj", P, C))
     files["glb_points"] = str(exp.write_glb_points(job / "export" / "scene_points.glb", P, C))
+    if las:
+        files["las"] = str(exp.write_las(job / "export" / "scene.las", P, C,
+                                         system_id="pointbridge"))
     if mesh:
         occ_d = {k: occ[k] for k in occ.files}
         v, f, vc = exp.mesh_from_occupancy(occ_d, point_colors=C, point_xyz=P)
@@ -295,46 +368,104 @@ def export(job: str | Path, *, title: str | None = None, max_view_points: int = 
                                             model["layers"]["floor_plan"]))
     files["csv"] = str(exp.write_objects_csv(job / "world" / "objects.csv",
                                             model["layers"]["objects"]))
+    # 逐帧残差表：验收时最常被追问的就是"哪一帧在拖后腿"
+    files["per_frame_csv"] = str(exp.write_per_frame_csv(
+        job / "report" / "per_frame.csv", _per_frame_rows(job, sp, cams)))
     vpath = viewer.write_viewer(job / "view" / "scene_viewer.html", model, P, C, cams,
                                 max_points=max_view_points,
                                 title=title or f"PointBridge · {job.name}")
     files["viewer"] = str(vpath)
 
-    qa = qa_report(job)
-    _finish(job, "export", t, files)
-    return {"job": str(job), "files": files, "qa": {"verdict": qa["verdict"],
-                                                    "failed_checks": qa["failed_checks"]}}
+    stats = exp.point_stats(P, floor_area=model["layers"]["floor_plan"].get("area"))
+    qa = qa_report(job, stats=stats)
+    files_extra = {"point_stats": stats}
+    _finish(job, "export", t, {**files, **files_extra})
+    return {"job": str(job), "files": files, "stats": stats,
+            "qa": {"verdict": qa["verdict"], "failed_checks": qa["failed_checks"]}}
+
+
+def _per_frame_rows(job: Path, sp, cams: list[dict]) -> list[dict]:
+    # errors 是"每个点"的平均重投影误差，obs_frame 是"每次观测"的帧号：
+    # 必须先用 obs_pid 把点误差展开成观测误差，否则长度对不上
+    errs = np.asarray(sp["errors"], float)
+    pid = np.asarray(sp["obs_pid"], np.int64)
+    of = np.asarray(sp["obs_frame"], np.int64)
+    errs_obs = errs[pid] if len(pid) else np.zeros(0)
+    rows = []
+    for c in sorted(cams, key=lambda c: c["frame"]):
+        sel = errs_obs[of == int(c["frame"])]
+        if len(sel) == 0:
+            med = p90 = ""
+        else:
+            med, p90 = round(float(np.median(sel)), 3), round(float(np.percentile(sel, 90)), 3)
+        rows.append({"frame": c["frame"], "file": c["file"],
+                     "centre_x": round(c["center"][0], 3), "centre_y": round(c["center"][1], 3),
+                     "centre_z": round(c["center"][2], 3), "points": c.get("n_points", ""),
+                     "median_reproj_px": med, "p90_reproj_px": p90})
+    return rows
 
 
 # ------------------------------------------------------------------ QA
-def qa_report(job: str | Path) -> dict:
+DEFAULT_GATES = {
+    "min_registered_ratio": 0.6,
+    "max_median_reproj_px": 2.0,
+    "min_points": 500,
+    "min_mean_track_len": 2.2,
+    "min_density_ppm2": 150,
+    "max_frame_p90_px": 6.0,
+}
+
+
+def qa_report(job: str | Path, *, stats: dict | None = None, gates: dict | None = None) -> dict:
     job = Path(job).expanduser().resolve()
     sp = np.load(job / "sparse" / "sparse.npz", allow_pickle=False)
     man = _load_manifest(job)
     cal = jload(job / "calib" / "calibration.json")
     wm = jload(job / "world" / "world.json")
     st = man["stages"].get("reconstruct", {}).get("outputs", {})
+    G = {**DEFAULT_GATES, **(gates or {})}
     errs = sp["errors"]
+    pid = np.asarray(sp["obs_pid"], np.int64)
+    of = np.asarray(sp["obs_frame"], np.int64)
+    # errors 是每点一个值，obs_frame 是每观测一个：先展开成观测误差再按帧取
+    errs_obs = errs[pid] if len(pid) else np.zeros(0)
     track = sp["track_len"]
     frames = jload(job / "stage1_ingest.json")["frames"]
     n_frames = len(frames)
     reg = int(st.get("cameras") or man["stages"].get("reconstruct", {}).get("outputs", {}).get("cameras", 0))
     median_reproj = float(np.median(errs)) if len(errs) else 99.0
+    pst = stats or exp.point_stats(np.load(job / "world" / "points.npz")["points"],
+                                   floor_area=wm["layers"]["floor_plan"].get("area"))
+    # 每帧 p90，找出拖后腿的帧
+    frame_p90 = []
+    for f in range(n_frames):
+        e = errs_obs[of == f]
+        if len(e):
+            frame_p90.append((float(np.percentile(e, 90)), f))
+    worst_frame = max(frame_p90, key=lambda x: x[0]) if frame_p90 else (0.0, -1)
 
     checks = []
 
     def add(name, value, ok, note):
         checks.append({"check": name, "value": value, "ok": bool(ok), "note": note})
 
-    add("registered_frames", f"{reg}/{n_frames}", reg / max(n_frames, 1) >= 0.6,
-        "share of keyframes that produced a pose")
-    add("median_reprojection_px", round(median_reproj, 2), median_reproj < 2.0,
-        "<=2 px usually means reliable geometry")
-    add("points", int(len(errs)), len(errs) >= 500, "sparse + densified point count")
+    add("registered_frames", f"{reg}/{n_frames}", reg / max(n_frames, 1) >= G["min_registered_ratio"],
+        f"keyframes with a pose (gate >= {G['min_registered_ratio'] * 100:.0f}%)")
+    add("median_reprojection_px", round(median_reproj, 2), median_reproj < G["max_median_reproj_px"],
+        f"median across all observations (gate < {G['max_median_reproj_px']} px)")
+    add("points", int(len(errs)), len(errs) >= G["min_points"],
+        f"cloud size (gate >= {G['min_points']})")
     add("mean_track_length", round(float(track.mean()), 2) if len(track) else 0,
-        (float(track.mean()) if len(track) else 0) >= 2.2, "views per 3D point")
+        (float(track.mean()) if len(track) else 0) >= G["min_mean_track_len"],
+        "views per 3D point")
+    add("point_density_ppm2", int(pst.get("density_ppm2", 0)),
+        int(pst.get("density_ppm2", 0)) >= G["min_density_ppm2"],
+        f"points per m2 of floor (gate >= {G['min_density_ppm2']})")
+    add("worst_frame_p90_px", round(worst_frame[0], 2),
+        worst_frame[0] <= G["max_frame_p90_px"],
+        f"frame {worst_frame[1]} p90 reprojection (gate <= {G['max_frame_p90_px']} px)")
     add("scale_anchored", cal["scale"]["source"], cal["scale"]["source"] != "uncalibrated",
-        "metric units need --cam-height with a visible floor, or --scale")
+        "metric units need an anchor: --cam-height, --ref-distance or --scale")
     if cal["gravity"].get("verified"):
         g = cal["gravity"].get("ground_rms") or 99.0
         add("ground_rms_m", round(float(g), 4), float(g) < 0.05,
@@ -345,10 +476,12 @@ def qa_report(job: str | Path) -> dict:
     add("camera_height_spread", cal["scale"]["camera_height_spread"],
         cal["scale"]["camera_height_spread"] < 0.35, "vertical drift along the trajectory")
     add("reconstruction_engine", st.get("engine") or "native", True,
-        "colmap = bundle-adjusted trajectories, native = dependency-free fallback")
+        "colmap = bundle-adjusted trajectories, chunked = long-video windows, native = fallback")
     n_bad = sum(1 for c in checks if not c["ok"])
     verdict = "pass" if n_bad == 0 else ("warn" if n_bad <= 2 else "fail")
     qa = {"verdict": verdict, "failed_checks": n_bad, "checks": checks,
+          "gates": G, "point_stats": pst, "worst_frame": {"frame": worst_frame[1],
+                                                          "p90_reproj_px": round(worst_frame[0], 3)},
           "stats": wm["stats"], "created": now_iso(), "job": str(job)}
     jdump(job / "report" / "qa.json", qa)
     (job / "report").mkdir(parents=True, exist_ok=True)
@@ -377,15 +510,23 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
         cam_height: float | None = None, scale: float | None = None,
         up_axis: str = "auto", voxel: float = 0.06, densify: bool = True,
         nfeatures: int = 4000, window: int = 6, cluster_eps: float = 0.22,
-        title: str | None = None, engine: str = "auto") -> dict:
+        title: str | None = None, engine: str = "auto", chunk: int = 0,
+        chunk_overlap: int = 18, ref_distance: float | None = None,
+        ref_points: list[float] | None = None, clean_cloud: bool = True,
+        clean_envelope: float = 2.2, clean_sigma: float = 3.0,
+        dense_features: int = 6000) -> dict:
     video = Path(video).expanduser().resolve()
     job = Path(job).expanduser().resolve() if job else default_job_dir(video)
     job.mkdir(parents=True, exist_ok=True)
     t = Timer()
     ingest(video, job, fps=fps, max_frames=max_frames,
            proc_max_dim=proc_max_dim, fov_h=fov_h)
-    recon = reconstruct(job, nfeatures=nfeatures, window=window, densify=densify, engine=engine)
-    cal = calibrate(job, cam_height=cam_height, scale=scale, up_axis=up_axis)
+    recon = reconstruct(job, nfeatures=nfeatures, window=window, densify=densify,
+                        engine=engine, chunk=chunk, chunk_overlap=chunk_overlap,
+                        clean_cloud=clean_cloud, clean_envelope=clean_envelope,
+                        clean_sigma=clean_sigma, dense_features=dense_features)
+    cal = calibrate(job, cam_height=cam_height, scale=scale, up_axis=up_axis,
+                    ref_distance=ref_distance, ref_points=ref_points)
     wor = world_model(job, voxel=voxel, cluster_eps=cluster_eps)
     ex = export(job, title=title)
     m = _load_manifest(job)
@@ -401,6 +542,7 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
         "trajectory_m": wor["stats"]["trajectory_length_m"],
         "floor_area_m2": wor["stats"]["floor_area_m2"],
         "objects": wor["stats"]["objects"],
+        "density_ppm2": ex["stats"].get("density_ppm2"),
         "total_s": round(t.ms / 1000, 2),
         "files": ex["files"],
     }

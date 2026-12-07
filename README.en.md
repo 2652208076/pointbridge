@@ -56,10 +56,22 @@ job/
 | `native` | pure-numpy fallback (ratio matching, union-find tracks, incremental PnP, consistent triangulation, iterative trimming) | 0.70 px, 0.8–1.5 m ATE — no BA, so drift stays |
 | `auto` (default) | COLMAP when importable, native otherwise, with automatic fallback on failure | |
 
+## Long videos: chunked reconstruction
+
+A single incremental run collapses on hundreds of frames (the 120-frame benchmark died at image 105 in mapping), so long sequences go through overlapping windows:
+
+```bash
+pbridge run scan.mp4 job/scan --engine colmap --chunk 45 --chunk-overlap 15
+```
+
+Each window is reconstructed on its own, then placed by solving rotation from the camera orientations of the overlap frames, scale from baseline-length ratios, and translation from centroid differences; a window whose overlap residual exceeds 8% of the scene extent is dropped whole. The merge voxel-dedupes points, dedupes cameras by frame, and runs an outlier clean-up. Chunk models are cached and reused, so a crash no longer costs the whole run.
+
+120-frame benchmark: 4/4 windows aligned (residuals 0.7% / 0.3% / 1.5%), 120/120 cameras, 0.49 px median reprojection, 0.0117 m trajectory ATE.
+
 ## Calibration: only claims what it measures
 
 - **Gravity** — average of all camera up vectors.
-- **Floor** — repeated RANSAC, normal near gravity, cameras above it.
+- **Floor** — seeded from the low end of the height distribution, refined by SVD and by its own inliers, then the *lowest* sufficiently large candidate wins (a desk is horizontal too, but it is not the floor).
 - **Scale** — `--cam-height` only counts when the floor was *verified*. Otherwise the height is measured against a guessed floor, which is circular; units stay `scene-unit`, QA says so, and you pin the scale with `--scale <metres per unit>`.
 
 World frame: X right, Y forward, Z up, origin on the ground under the trajectory centroid.
@@ -76,13 +88,15 @@ World frame: X right, Y forward, Z up, origin on the ground under the trajectory
 {"mcpServers": {"pointbridge": {"command": "pbridge", "args": ["mcp"]}}}
 ```
 
-11 tools: `pb_run`, `pb_ingest`, `pb_reconstruct`, `pb_calibrate`, `pb_world_model`, `pb_export`, `pb_status`, `pb_query`, `pb_list_jobs`, `pb_demo`, `pb_bench`. `initialize` returns the workflow instructions; `tools/call` errors come back as `isError` text; all logging goes to stderr so stdout stays a clean JSON-RPC channel.
+12 tools: `pb_run`, `pb_ingest`, `pb_reconstruct`, `pb_calibrate`, `pb_world_model`, `pb_export`, `pb_qa`, `pb_status`, `pb_query`, `pb_list_jobs`, `pb_demo`, `pb_bench`. `initialize` returns the workflow instructions; `tools/call` errors come back as `isError` text; all logging goes to stderr so stdout stays a clean JSON-RPC channel.
 
 ## Known limits
 
 1. Sparse cloud, not dense MVS — low-texture floors often produce no points, hence `ground: unverified` is a normal outcome.
 2. Object labels are size heuristics; adjacent boxes may merge into one cluster.
 3. Monocular absolute scale has to come from outside (camera height, known dimension, explicit `--scale`). PointBridge will not pretend otherwise.
-4. >100 keyframes: use `--engine colmap` with sequential matching.
+4. >100 keyframes: `--engine colmap --chunk`; single-pass mapping and the native engine both fall over at that size.
+5. The 150 pts/m² density gate is unstable in sparse mode (216 at true scale but 107 at the camera-height scale, 120 frames). Enable `--dense-features` for the CPU semi-dense pass to pass reliably.
+6. Deriving metric scale from camera height carries ~17% error (0.570 vs the true 0.489 m/unit at 120 frames; `bench` reconstructs a similarity scale of 0.858, consistent with exactly that). Use `--ref-distance --ref-points` when it matters.
 
 MIT © 张亮

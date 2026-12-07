@@ -62,7 +62,8 @@ job/
 | `pbridge reconstruct <job> --engine colmap` | 只做重建 |
 | `pbridge calibrate <job> --cam-height 1.45` | 只做标定 |
 | `pbridge world <job> --voxel 0.08` | 只做世界模型 |
-| `pbridge export <job>` | 只做导出 + 查看器 + QA |
+| `pbridge export <job>` | 只做导出（PLY/OBJ/GLB/LAS/GeoJSON）+ 查看器 + QA |
+| `pbridge qa <job> --strict` | 只跑质量门禁，不合规退出码 2 |
 | `pbridge status <job>` | 阶段状态、耗时、是否 stale |
 | `pbridge query <job> --action summary\|objects\|height\|clearance\|path` | 查询世界模型 |
 | `pbridge bench <job> --gt gt.json` | 与真值比 ATE |
@@ -76,12 +77,24 @@ job/
 - `--engine native`：纯 numpy 实现（成对匹配 + union-find 轨迹 + 增量 PnP + 一致性三角化 + 迭代裁剪），无任何原生依赖，没有 BA，同一基准上 ATE 约 0.8–1.5 m。
 - `--engine auto`（默认）：装了 pycolmap 就用 COLMAP，否则退回 native。COLMAP 失败会记日志并自动降级，不会让整条链路断掉。
 
+## 长视频：分块重建
+
+单趟增量重建在数百帧上会失控（实测 120 帧单趟跑到第 105 帧进程直接退出），所以长视频走重叠分块：
+
+```bash
+pbridge run scan.mp4 job/scan --engine colmap --chunk 45 --chunk-overlap 15
+```
+
+每一块独立重建，再按重叠帧的相机朝向解相对旋转、基线长度比解尺度、质心差解平移，块间残差超过 8% 就整块丢弃；合并后体素去重、按帧去重相机、再做一遍离群清理。块模型落盘后会复用，崩了重跑不用重新等。
+
+120 帧合成基准实测：4 窗全部对齐（残差 0.7%/0.3%/1.5%）、120/120 相机、中位重投影 0.49 px、轨迹 ATE 0.0117 m。
+
 ## 标定的诚实性
 
 PointBridge 只报告它真的测到的东西：
 
 - **重力**：所有相机 up 向量求平均，比单点估计稳；
-- **地面**：RANSAC 剥离候选平面，要求法向近重力、且绝大多数相机在其上方；
+- **地面**：从高度分布低端取种子平面、SVD 拟合、用平面内点再拟合一次，要求法向近重力且绝大多数相机在其上方；在足够大的候选里取**最低**的那个（桌面也水平，但不是地板）；
 - **尺度**：只有"地面被验证"时，才用 `--cam-height` 反推米制——否则相机高度是相对一个猜测的地板量的，比出来的是循环定义，此时单位保持 `scene-unit` 并在 QA 里标 `需注意`，让你用 `--scale <米/单位>` 自己钉。
 
 世界坐标系：X 右、Y 前、Z 上（右手系），原点在轨迹质心正下方的地面。
@@ -107,7 +120,7 @@ PointBridge 只报告它真的测到的东西：
 }
 ```
 
-11 个工具：`pb_run`、`pb_ingest`、`pb_reconstruct`、`pb_calibrate`、`pb_world_model`、`pb_export`、`pb_status`、`pb_query`、`pb_list_jobs`、`pb_demo`、`pb_bench`。`initialize` 会返回一段工作流说明，模型按"先 run 或分阶段 → 用 status 看 stale → 用 query 取数"的顺序自己走。
+12 个工具：`pb_run`、`pb_ingest`、`pb_reconstruct`、`pb_calibrate`、`pb_world_model`、`pb_export`、`pb_qa`、`pb_status`、`pb_query`、`pb_list_jobs`、`pb_demo`、`pb_bench`。`initialize` 会返回一段工作流说明，模型按"先 run 或分阶段 → 用 status 看 stale → 用 query 取数"的顺序自己走。
 
 设计上刻意让 MCP 与 CLI 共用同一套 `pipeline` 函数：**模型能做的和你能做的完全一样**，不存在"MCP 隐藏了某些能力"。
 
@@ -116,7 +129,9 @@ PointBridge 只报告它真的测到的东西：
 1. 稀疏点云不是稠密重建。地板、纯色墙面这类低纹理面往往采不到点，因此地面平面常常"不可验证"，尺度需要人来钉。
 2. 对象标签是尺寸启发式，不认物体类别，两个相邻箱子可能被合成一簇。
 3. 单目视频的绝对尺度本质上来自外部信息（相机高度 / 已知尺寸 / 显式 scale），PointBridge 不假装能从画面里凭空得到米。
-4. 长视频、大场景（>100 帧）建议 `--engine colmap` 并配合 `match_sequential`，纯 native 引擎在百帧级别会明显变慢。
+4. 长视频（>100 帧）必须 `--engine colmap --chunk`；单趟重建与纯 native 引擎在这个量级都不稳。
+5. 点密度门禁（150 点/m²）在稀疏模式下不稳（120 帧按真值尺度 216 点/m² 过线，但按相机高度尺度只有 107），要稳定过门禁得开 `--dense-features` 做 CPU 半稠密补点。
+6. 用相机高度反推米制尺度有约 17% 误差（120 帧实测 0.570 vs 真值 0.489 m/单位；`bench` 反算相似尺度 0.858 与之一致）。要精确就用 `--ref-distance --ref-points` 给一段已知长度。
 
 ## 目录
 

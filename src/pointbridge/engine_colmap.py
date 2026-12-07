@@ -45,13 +45,23 @@ def _fd1_to_stderr():
 
 def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, workdir: Path, *,
                 max_features: int = 8000, exhaustive: bool | None = None,
-                refine_intrinsics: bool = False) -> dict:
+                refine_intrinsics: bool = False, reuse: bool = True) -> dict:
     import pycolmap
 
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     db = workdir / "database.db"
     model_dir = workdir / "sparse"
+    # 断点续跑：已经建好的模型直接复用。分块作业一次要跑十几分钟，崩一次全丢
+    # 太浪费；分块目录按序列顺序编号，复用是安全的
+    for sub in sorted(model_dir.glob("*")) if model_dir.exists() else []:
+        if reuse and (sub / "cameras.bin").exists():
+            import pycolmap as _pc
+
+            rec = _pc.Reconstruction(str(sub))
+            if rec.num_reg_images() >= max(2, len(frames) // 3):
+                log(f"colmap: reusing model at {sub} ({rec.num_reg_images()} images)")
+                return convert(rec, frames)
     for p in (db,):
         if p.exists():
             p.unlink()
@@ -108,7 +118,9 @@ def convert(rec, frames: list[dict]) -> dict:
     import pycolmap
 
     # ---- convert to the pipeline's structures
-    name_to_frame = {f["file"]: f["id"] for f in frames}
+    # 用"位置"而不是 ingest 里的全局 id 做映射：分块重建传进来的是原序列的子集，
+    # id 可能是 30..74，直接拿去索引 45 帧的列表会越界
+    name_to_frame = {f["file"]: i for i, f in enumerate(frames)}
     images = list(rec.images.values())
     cams = []
     for im in images:

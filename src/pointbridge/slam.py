@@ -250,24 +250,49 @@ class SfM:
         log(f"tracks: {len(self.track_obs)} multi-view tracks from {sum(len(v) for v in groups.values())} nodes")
 
     # -------- 2. initialisation
-    def initialise(self) -> None:
-        best = max(self.matches.items(), key=lambda kv: len(kv[1]))
-        (i, j), m = best
-        p1 = self.feats[i].kps[m[:, 0]]
-        p2 = self.feats[j].kps[m[:, 1]]
-        E, emask = cv2.findEssentialMat(p1, p2, self.K, method=cv2.RANSAC,
-                                        prob=0.999, threshold=1.5)
-        if E is None or np.asarray(E).shape != (3, 3):
-            raise RuntimeError("essential matrix estimation failed on the best pair")
-        _, R, t, pose_mask = cv2.recoverPose(E, p1, p2, self.K, mask=emask.copy())
-        self.R[i], self.t[i] = np.eye(3), np.zeros(3)
-        self.R[j], self.t[j] = R, t.ravel()
-        self.triangulate_for({i, j}, only_pair=(min(i, j), max(i, j)))
-        n_pts = len(self.pts)
-        if n_pts < 15:
-            raise RuntimeError(f"initialisation produced only {n_pts} points")
-        log(f"init on frames {i},{j}: {n_pts} seed points, baseline "
-            f"{np.linalg.norm(self._C(i) - self._C(j)):.4f} su")
+    def initialise(self, tries: int = 10, min_seed: int = 15) -> None:
+        """试多个候选种子对，取第一个能真正三角化出点的。
+
+        种子对不能只按匹配数挑：相邻两帧匹配最多，但基线最短，三角化出来的
+        点全在无穷远，视差过滤一过就归零。所以按 匹配数 * 基线跨度 排序，
+        优先选跨了 2 帧以上的对；失败的候选回滚后换下一对。
+        """
+        cands = [(len(m) * min(3, max(1, abs(j - i))), (i, j), m)
+                 for (i, j), m in self.matches.items()]
+        cands.sort(key=lambda t: -t[0])
+        details = []
+        for score, (i, j), m in cands[:tries]:
+            p1 = self.feats[i].kps[m[:, 0]]
+            p2 = self.feats[j].kps[m[:, 1]]
+            E, emask = cv2.findEssentialMat(p1, p2, self.K, method=cv2.RANSAC,
+                                            prob=0.999, threshold=1.5)
+            if E is None or np.asarray(E).shape != (3, 3):
+                details.append(f"{i}-{j}: essential failed")
+                continue
+            # 不要把 findEssentialMat 的 mask 传给 recoverPose：它要的是内点掩码，
+            # 直接透传会把绝大多数内点当外点，位姿退化成纯旋转
+            _, R, t, pm = cv2.recoverPose(np.asarray(E).reshape(3, 3), p1, p2, self.K)
+            if int(pm.sum()) < 40:
+                details.append(f"{i}-{j}: only {int(pm.sum())} pose inliers")
+                continue
+            self.R[i], self.t[i] = np.eye(3), np.zeros(3)
+            self.R[j], self.t[j] = R, t.ravel()
+            snap = (len(self.pts), list(self.alive), list(self.pt_track), list(self.track_pt),
+                    {k: list(v) for k, v in self.tracks_by_frame.items()})
+            created = self.triangulate_for({i, j})
+            if created >= min_seed:
+                log(f"init on frames {i},{j}: {created} seed points from {len(m)} matches, "
+                    f"baseline {np.linalg.norm(self._C(i) - self._C(j)):.4f} su")
+                return
+            # 回滚：这些点不可用，清掉再试下一对
+            n_pts, alive, pt_track, track_pt, tbf = snap
+            del self.pts[n_pts:], self.alive[n_pts:], self.pt_track[n_pts:]
+            self.track_pt = track_pt
+            self.tracks_by_frame = defaultdict(list, tbf)
+            del self.R[i], self.t[i], self.R[j], self.t[j]
+            details.append(f"{i}-{j}: only {created} points")
+        raise RuntimeError("initialisation failed on every candidate pair ("
+                           + "; ".join(details[:4]) + ")")
 
     # -------- 3. triangulation of tracks
     def triangulate_for(self, frames: set[int], only_pair=None, *, max_err: float = 2.0,
