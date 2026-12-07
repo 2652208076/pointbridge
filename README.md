@@ -101,6 +101,24 @@ pbridge batch a.mp4 b.mp4 c.mp4 -o ./jobs --low # 串行、失败隔离、作业
 
 `pbridge batch` 的并发数跟随档位（low 1 / balanced 2 / fast 4）。**并发是内存换来的**：每个作业峰值 6.4 GB，余量不足 8 GB 时请留在 1。作业级跳过已验证：完成的作业再跑一遍是 52.7 s → 0.9 s。
 
+## 不止视频：导入别人的重建（Bundler）
+
+手里没有视频、只有一套现成的 SfM 结果时，不用重跑 COLMAP：
+
+```bash
+pbridge import-bundler bundle.out ./images job/ --max-dim 900 --min-track 3
+pbridge densify job/ --spatial --features 4000     # 可选：用它的位姿补点
+```
+
+`bundle.out` 的两种观测写法（`<cam> <key>` / `<cam> <key> <x> <y>`）都支持；后者
+会被用来算**真实重投影误差**，写进 QA 而不是自评 0。导入时每张图等比缩放进统一
+画布，黑边带来的主点平移记进**每帧 K**——照片集焦距各不相同，这一条不做，补点
+的射线会全错。
+
+实测（Notre-Dame，715 张 Flickr 照片 / 127,431 点）：导入 37 s，重投影中位
+3.98 px。尺度不来自相机高度（导入云没有），只能按已知建筑尺寸反推：正立面两塔
+外缘 41 m ↔ 0.888 su → 46.19 m/单位，属**估算锚定**，误差按 ±10% 记。
+
 ## 两个重建引擎
 
 - `--engine colmap`：pycolmap 的增量式 SfM，带全局光束法平差。合成基准上 30 关键帧、平均重投影 0.37 px、轨迹 ATE 约 **5 mm**（0.03% 轨迹长度）。

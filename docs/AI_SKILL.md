@@ -123,6 +123,19 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 - 单位不是 `m` 时，所有尺寸都要带单位后缀 `su`，并主动说明"缺少尺度锚点"。
 - QA 是 `warn` 时，把没过的检查项**原样告诉用户**，不要自己下"没问题"的结论。
 
+### I. 只有照片和现成位姿（Bundler）
+
+没有视频、只有 `bundle.out` + 图片目录时：
+
+```bash
+pbridge import-bundler bundle.out ./images job/ --max-dim 900 --min-track 3
+pbridge densify job/ --spatial --features 4000
+```
+
+导入后 `sparse/cameras.json` 每帧自带 `K`；`calibrate --cam-height` 不适用（没有
+相机高度），尺度要么 `--scale` 显式给，要么按已知建筑尺寸反推并在报告里标"估算"。
+照片集的补点产量远低于视频（尺度差导致 NCC 失效），别把导入的 127k 当成补出来的。
+
 ### H. 机器不够：先降档，再谈精度
 
 用户说"电脑卡 / 风扇狂转 / 内存不够 / 别占满"时，不要只会建议换机器——先调资源预算，再决定要不要补点：

@@ -341,6 +341,50 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
             "retired_points": st.get("retired", 0)}
 
 
+def densify_job(job: str | Path, *, features: int = 6000, max_points: int = 120_000,
+                pairs_per_frame: int = 3, partners: dict[int, list[int]] | None = None,
+                voxel_frac: float = 0.002, ncc_thresh: float = 0.55,
+                max_reproj: float = 1.2, min_parallax_deg: float = 1.5) -> dict:
+    """给一个已经有点云的作业补点（不再重跑重建）。
+
+    视频作业通常由 reconstruct 顺手做完；这个入口是给"导入外部位姿"的作业用的：
+    位姿是别人算的，点云是别人的稀疏骨架，能加厚的只剩我们自己这一层。
+    """
+    job = Path(job).expanduser().resolve()
+    sp = np.load(job / "sparse" / "sparse.npz", allow_pickle=False)
+    cams = jload(job / "sparse" / "cameras.json")["cameras"]
+    K = np.asarray(jload(job / "sparse" / "intrinsics.json")["K"], float)
+    meta = jload(job / "stage1_ingest.json")
+    P0 = np.asarray(sp["points"], float)
+    C0 = np.asarray(sp["colors"], np.uint8)
+    d = dense.densify(meta["frames"], job / "frames", K, cams, P0, C0,
+                      features=features, max_points=max_points,
+                      pairs_per_frame=pairs_per_frame, partners=partners,
+                      voxel_frac=voxel_frac, ncc_thresh=ncc_thresh,
+                      max_reproj=max_reproj, min_parallax_deg=min_parallax_deg)
+    if not len(d["points"]):
+        log("densify: nothing added")
+        return {"added": 0, "points": int(len(P0))}
+    P = np.vstack([P0, d["points"]])
+    C = np.vstack([C0, d["colors"]])
+    E = np.concatenate([np.asarray(sp["errors"], float), d["errors"].astype(float)])
+    TL = np.concatenate([np.asarray(sp["track_len"]), d["track_len"]])
+    op = np.concatenate([np.asarray(sp["obs_pid"], np.int64),
+                         d["obs_pid"].astype(np.int64) + len(P0)])
+    of = np.concatenate([np.asarray(sp["obs_frame"], np.int64), d["obs_frame"].astype(np.int64)])
+    np.savez_compressed(job / "sparse" / "sparse.npz", points=P, colors=C, errors=E,
+                        track_len=TL, obs_pid=op, obs_frame=of, K=sp["K"])
+    eng = jload(job / "sparse" / "engine.json")
+    eng["stats"]["points"] = int(len(P))
+    eng["stats"]["densified"] = int(len(d["points"]))
+    jdump(job / "sparse" / "engine.json", eng)
+    m = _load_manifest(job)
+    m["stages"].setdefault("reconstruct", {})
+    m["stages"]["reconstruct"]["outputs"] = {
+        **(m["stages"]["reconstruct"].get("outputs") or {}), "points": int(len(P))}
+    _save_manifest(job, m)
+    return {"added": int(len(d["points"]), ), "points": int(len(P)), "stats": d["stats"]}
+
 def calibrate(job: str | Path, *, cam_height: float | None = None,
               scale: float | None = None, up_axis: str = "auto",
               refine_ground: bool = True, ref_distance: float | None = None,

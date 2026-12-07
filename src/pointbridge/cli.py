@@ -140,6 +140,32 @@ def build_parser() -> argparse.ArgumentParser:
                     help="re-run every stage even when it is already done")
     sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    # import-bundler
+    sp = _sub("import-bundler", help="import an external Bundler (.out) reconstruction as a job")
+    sp.add_argument("bundle", help="bundle.out")
+    sp.add_argument("images", help="image folder (or pass --list-file)")
+    sp.add_argument("job")
+    sp.add_argument("--max-dim", type=int, default=900, help="long side of the working canvas")
+    sp.add_argument("--min-track", type=int, default=3, help="drop points seen by fewer cameras")
+    sp.add_argument("--list-file", help="Bundler list.txt (default: sibling of the image folder)")
+    sp.add_argument("--densify", action="store_true", help="run the CPU densify pass right away")
+    sp.add_argument("--features", type=int, default=6000)
+
+    # densify
+    sp = _sub("densify", help="add points to an existing job using its poses")
+    sp.add_argument("job")
+    sp.add_argument("--features", type=int, default=6000)
+    sp.add_argument("--max-points", type=int, default=120_000)
+    sp.add_argument("--pairs-per-frame", type=int, default=3)
+    sp.add_argument("--voxel-frac", type=float, default=0.002,
+                    help="体素边长 = 该值 × 点云跨度；外部稠密云可下调到 0.0005")
+    sp.add_argument("--ncc", type=float, default=0.55)
+    sp.add_argument("--max-reproj", type=float, default=1.2)
+    sp.add_argument("--min-parallax", type=float, default=1.5)
+    sp.add_argument("--spatial", action="store_true",
+                    help="photos have no time order: pick partners by baseline + view angle")
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     # batch
     sp = _sub("batch", help="many videos at once: concurrent, resume, failure isolation")
     sp.add_argument("videos", nargs="+")
@@ -289,6 +315,37 @@ def main(argv: list[str] | None = None) -> int:
                 "instructions": INSTRUCTIONS,
             }
             _out(info, True)
+            return 0
+
+        if args.cmd == "import-bundler":
+            from .importers import import_bundler
+            r = import_bundler(args.bundle, args.images, args.job, max_dim=args.max_dim,
+                               min_track=args.min_track, list_file=args.list_file)
+            if getattr(args, "densify", False):
+                from .importers import view_partners
+                cams = jload(Path(args.job) / "sparse" / "cameras.json")["cameras"]
+                d = pipeline.densify_job(args.job, features=args.features,
+                                         partners=view_partners(cams))
+                r["added"] = d["added"]
+                r["points_total"] = d["points"]
+            _out(r, js, f"imported {r['cameras']} cameras / {r['points']} points -> {r['job']}"
+                        + (f"\n+dense {r.get('added', 0)} points (total {r.get('points_total')})"
+                           if getattr(args, "densify", False) else ""))
+            return 0
+
+        if args.cmd == "densify":
+            partners = None
+            if args.spatial:
+                from .importers import view_partners
+                cams = jload(Path(args.job) / "sparse" / "cameras.json")["cameras"]
+                partners = view_partners(cams, k=args.pairs_per_frame)
+            d = pipeline.densify_job(args.job, features=args.features,
+                                     max_points=args.max_points,
+                                     pairs_per_frame=args.pairs_per_frame,
+                                     partners=partners, voxel_frac=args.voxel_frac,
+                                     ncc_thresh=args.ncc, max_reproj=args.max_reproj,
+                                     min_parallax_deg=args.min_parallax)
+            _out(d, js, f"densify: +{d['added']} points -> {d['points']} total")
             return 0
 
         if args.cmd == "run":

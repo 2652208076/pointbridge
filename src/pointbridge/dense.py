@@ -112,6 +112,7 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
             voxel_frac: float = 0.002, ncc_thresh: float = 0.55,
             max_reproj: float = 1.2, min_parallax_deg: float = 1.5,
             pairs_per_frame: int = 3, max_gap: int = 8, max_points: int = 120_000,
+            partners: dict[int, list[int]] | None = None,
             seed: int = 0) -> dict:
     """返回附加点云：points/colors/errors/track_len/obs_pid/obs_frame + stats。"""
     frames_dir = Path(frames_dir)
@@ -119,8 +120,12 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
     ids = sorted(by_frame)
     if len(ids) < 3:
         return _empty()
+    def _K(i):
+        # 外部导入的照片集每帧焦距/黑边不同，K 逐帧存；视视频作业仍用同一份 K
+        return np.asarray(by_frame[i].get("K") or K, float)
+
     cams = {i: (np.asarray(by_frame[i]["R"], float), np.asarray(by_frame[i]["t"], float),
-                np.asarray(by_frame[i]["center"], float)) for i in ids}
+                np.asarray(by_frame[i]["center"], float), _K(i)) for i in ids}
     # 用 2-98 分位跨度而不是 max-min：一两个鬼点就能把包围盒撑大三倍，
     # 于是基线阈值和体素尺寸全部跟着失准（补点产量会掉一个数量级）。
     diag = float(np.linalg.norm(np.percentile(P0, 98, axis=0) -
@@ -142,24 +147,34 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
     stats = {"pairs": 0, "candidates": 0, "kept": 0, "ncc_rejected": 0, "third_rejected": 0}
 
     for _, i in enumerate(ids):
-        c_R, c_t, c_C = cams[i]
+        c_R, c_t, c_C, _Ki = cams[i]
         _get(i, True)
         # 伙伴按"基线够用"挑，而不是按"后面第几帧"挑：慢速单趟素材每帧只走
         # 0.3 su，固定取后两帧会全部被基线门槛挡掉（实测 120 帧作业产量直接为 0）。
-        partners, scanned = [], 0
-        for j in ids:
-            if j <= i:
-                continue
-            scanned += 1
-            if scanned > max_gap:
-                break
-            baseline = float(np.linalg.norm(cams[i][2] - cams[j][2]))
-            if baseline < max(0.02 * diag, 1e-6):
-                continue
-            partners.append((j, baseline))
-            if len(partners) >= pairs_per_frame:
-                break
-        for j, baseline in partners:
+        chosen, scanned = [], 0
+        if partners is not None:
+            # 外部导入的照片集没有时间顺序，按"第几帧往后数"挑伙伴毫无意义：
+            # 这里直接吃调用方算好的空间邻居（按基线 + 视线夹角筛过）
+            for j in partners.get(i, [])[:pairs_per_frame]:
+                if j == i:
+                    continue
+                baseline = float(np.linalg.norm(cams[i][2] - cams[j][2]))
+                if baseline >= max(0.02 * diag, 1e-6):
+                    chosen.append((j, baseline))
+        else:
+            for j in ids:
+                if j <= i:
+                    continue
+                scanned += 1
+                if scanned > max_gap:
+                    break
+                baseline = float(np.linalg.norm(cams[i][2] - cams[j][2]))
+                if baseline < max(0.02 * diag, 1e-6):
+                    continue
+                chosen.append((j, baseline))
+                if len(chosen) >= pairs_per_frame:
+                    break
+        for j, baseline in chosen:
             _get(j, True)
             if len(descs[i]) < 50 or len(descs[j]) < 50:
                 continue
@@ -173,13 +188,14 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
 
             R1, t1 = cams[i][0], cams[i][1]
             R2, t2 = cams[j][0], cams[j][1]
-            P1 = K @ np.hstack([R1, t1.reshape(3, 1)])
-            P2 = K @ np.hstack([R2, t2.reshape(3, 1)])
+            K1, K2 = cams[i][3], cams[j][3]
+            P1 = K1 @ np.hstack([R1, t1.reshape(3, 1)])
+            P2 = K2 @ np.hstack([R2, t2.reshape(3, 1)])
             X = cv2.triangulatePoints(P1, P2, x1.T.astype(np.float64),
                                       x2.T.astype(np.float64))
             X = (X[:3] / np.where(np.abs(X[3]) < 1e-12, 1e-12, X[3])).T
-            uv1, z1 = _project(K, R1, t1, X)
-            uv2, z2 = _project(K, R2, t2, X)
+            uv1, z1 = _project(K1, R1, t1, X)
+            uv2, z2 = _project(K2, R2, t2, X)
             e1 = np.linalg.norm(uv1 - x1, axis=1)
             e2 = np.linalg.norm(uv2 - x2, axis=1)
             # 视线夹角
@@ -209,7 +225,7 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
                 k = third[0]
                 _get(k, False)
                 R3, t3 = cams[k][0], cams[k][1]
-                uv3, z3 = _project(K, R3, t3, X)
+                uv3, z3 = _project(cams[k][3], R3, t3, X)
                 inside = ((z3 > 1e-6) & (uv3[:, 0] >= 4) & (uv3[:, 1] >= 4) &
                           (uv3[:, 0] < grays[k].shape[1] - 4) &
                           (uv3[:, 1] < grays[k].shape[0] - 4))
