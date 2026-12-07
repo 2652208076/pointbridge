@@ -45,6 +45,16 @@ def _orb_at(gray: np.ndarray, max_corners: int) -> tuple[np.ndarray, np.ndarray]
     return np.array([k.pt for k in kps], np.float32), desc
 
 
+def _subpix(gray: np.ndarray, xy: np.ndarray, r: int = 5) -> np.ndarray:
+    """把角点精定位到亚像素：三角化的深度误差直接跟像素坐标挂钩。"""
+    if len(xy) == 0:
+        return xy
+    pts = np.ascontiguousarray(xy.reshape(-1, 1, 2), dtype=np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.01)
+    cv2.cornerSubPix(gray, pts, (r, r), (-1, -1), crit)
+    return pts.reshape(-1, 2)
+
+
 def _match(da: np.ndarray, db: np.ndarray, ratio: float = 0.78) -> np.ndarray:
     if len(da) == 0 or len(db) == 0:
         return np.zeros((0, 2), np.int32)
@@ -99,9 +109,10 @@ def _project(K: np.ndarray, R: np.ndarray, t: np.ndarray, P: np.ndarray):
 
 def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[dict],
             P0: np.ndarray, C0: np.ndarray, *, features: int = 6000,
-            voxel_frac: float = 0.004, ncc_thresh: float = 0.55,
+            voxel_frac: float = 0.002, ncc_thresh: float = 0.55,
             max_reproj: float = 1.2, min_parallax_deg: float = 1.5,
-            pairs_per_frame: int = 2, seed: int = 0) -> dict:
+            pairs_per_frame: int = 3, max_gap: int = 8, max_points: int = 120_000,
+            seed: int = 0) -> dict:
     """返回附加点云：points/colors/errors/track_len/obs_pid/obs_frame + stats。"""
     frames_dir = Path(frames_dir)
     by_frame = {int(c["frame"]): c for c in cameras}
@@ -110,7 +121,10 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
         return _empty()
     cams = {i: (np.asarray(by_frame[i]["R"], float), np.asarray(by_frame[i]["t"], float),
                 np.asarray(by_frame[i]["center"], float)) for i in ids}
-    diag = float(np.linalg.norm(P0.max(0) - P0.min(0))) or 1.0
+    # 用 2-98 分位跨度而不是 max-min：一两个鬼点就能把包围盒撑大三倍，
+    # 于是基线阈值和体素尺寸全部跟着失准（补点产量会掉一个数量级）。
+    diag = float(np.linalg.norm(np.percentile(P0, 98, axis=0) -
+                                np.percentile(P0, 2, axis=0))) or 1.0
 
     grays, kps, descs = {}, {}, {}
 
@@ -130,12 +144,22 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
     for _, i in enumerate(ids):
         c_R, c_t, c_C = cams[i]
         _get(i, True)
-        # 与后面两帧配对：相邻帧基线太小没有视差，跨一帧才够
-        partners = [j for j in ids if j > i][:pairs_per_frame]
-        for j in partners:
+        # 伙伴按"基线够用"挑，而不是按"后面第几帧"挑：慢速单趟素材每帧只走
+        # 0.3 su，固定取后两帧会全部被基线门槛挡掉（实测 120 帧作业产量直接为 0）。
+        partners, scanned = [], 0
+        for j in ids:
+            if j <= i:
+                continue
+            scanned += 1
+            if scanned > max_gap:
+                break
             baseline = float(np.linalg.norm(cams[i][2] - cams[j][2]))
             if baseline < max(0.02 * diag, 1e-6):
                 continue
+            partners.append((j, baseline))
+            if len(partners) >= pairs_per_frame:
+                break
+        for j, baseline in partners:
             _get(j, True)
             if len(descs[i]) < 50 or len(descs[j]) < 50:
                 continue
@@ -143,7 +167,8 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
             if len(m) < 20:
                 continue
             stats["pairs"] += 1
-            x1, x2 = kps[i][m[:, 0]], kps[j][m[:, 1]]
+            # 亚像素精定位：整像素的角点误差会直接变成深度误差
+            x1, x2 = _subpix(grays[i], kps[i][m[:, 0]]), _subpix(grays[j], kps[j][m[:, 1]])
             stats["candidates"] += len(m)
 
             R1, t1 = cams[i][0], cams[i][1]
@@ -225,6 +250,11 @@ def densify(frames: list[dict], frames_dir: Path, K: np.ndarray, cameras: list[d
             out_of.append(np.full(len(Xk), j, np.int32))
             stats["kept"] += int(len(Xk))
             log(f"  dense pair {i}-{j}: +{len(Xk)} points (baseline {baseline:.2f} su)")
+            if stats["kept"] >= max_points:
+                log(f"dense: hit the {max_points} point cap, stopping early")
+                break
+        if stats["kept"] >= max_points:
+            break
 
     if not out_P:
         return _empty()

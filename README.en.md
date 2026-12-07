@@ -214,6 +214,25 @@ The floor gate also changed from "5% inliers" to "2% and at least 200 points": i
 
 QA gate 16, `chunk_merge_reproj` (<= 1.5 px), measures exactly this layer. None of the previous 15 gates could see "the merge bent the points" — the per-chunk COLMAP figure of 0.23 px made everything look fine.
 
+## Making the cloud thicker: why densification has to happen after the merge
+
+Sparse SfM keeps only features that track across many frames, so low-texture walls and floors barely get any points and the model comes out as a wireframe. `dense.py` fills that in with geometrically constrained two-view triangulation from known poses: corner detection, ORB matching (ratio test plus one-to-one), triangulation, chi-square / parallax / positive-depth filtering, two-view NCC plus a third-view check, then voxel dedup.
+
+Where it runs matters. **Do not densify per chunk**: a chunk is 12 frames with no shared frames, which yields 58 pairs and 1,752 points — 12% of the global cloud. The same material densified once against the merged poses gives twice the pairs and 88,674 points. So `chunked` no longer densifies; it happens once, after the merge.
+
+Three details decide whether that yield is actually realised:
+
+- **Do not use `max-min` for the scene scale**: one or two ghost points triple the bounding box, which breaks both the baseline gate and the voxel size, and costs an order of magnitude in yield (1,752 vs 88,674). Use the 2-98 percentile span.
+- **Pick partners by baseline, not by "next two frames"**: slow single-pass footage moves 0.3 su per frame, so a fixed next-two-frames rule is wiped out by the `0.02·diag` gate and the 120-frame job produced exactly zero points. Scan up to 8 frames ahead and take the first three with enough baseline.
+- **Corners must be refined to subpixel** (`cornerSubPix`): an integer-pixel error turns straight into a depth error.
+
+| job | points added | cloud after clean | density |
+|---|---|---|---|
+| `job_f_ring`, five windows of 12 | +95,857 | 101,403 (was 14,075) | 89 -> **616 /m2** |
+| `job_cc4`, four windows of 45 | +120,276 (hit the 120k cap) | 121,912 (was 17,856) | 106 -> **1550 /m2** |
+
+Densification does not touch poses, so the ATE is unchanged (4.20 cm / 1.17 cm); it only makes the cloud thick enough for the world model to measure floors and outlines.
+
 ## Calibration: only claims what it measures
 
 - **Gravity** — average of all camera up vectors.

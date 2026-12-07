@@ -174,10 +174,11 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
         # 回环检测在整条序列上做一次：块内用、跨块也用，避免每块重复扫
         loop_global = (loop.detect(meta["frames"], job / "frames", min_gap=loop_min_gap)
                        if loop_closure else None)
+        # 补点在合并之后统一做一次：每块只有十几帧，块的补点产量和覆盖率都很差
         out = chunked.reconstruct(meta["frames"], job / "frames", K, chunk=chunk,
                                   overlap=chunk_overlap, engine=eng,
                                   engine_fn=engine_fn, nfeatures=nfeatures,
-                                  window=window, densify=densify,
+                                  window=window, densify=False,
                                   loop_global=loop_global, global_ba=global_ba)
         eng = out["stats"]["engine"]
     elif eng == "colmap":

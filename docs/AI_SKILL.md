@@ -100,6 +100,7 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 | 帧数 < 15 | `stage1_ingest.json` 的 `frames` 与 `rejected` | 提高 `fps`，提高 `max_frames`，或重拍（走慢点、别转身太快） |
 | 注册率 < 60% | `median_reprojection_px`、`registered_ratio` | 换 `engine="colmap"`；纹理太少就补拍 |
 | 注册率卡在"一个窗口的比例"（如 30/60） | `engine.json.chunked.chunk_edges` 是否为空、`loop.cross_edges` | 窗口间没有共享帧：把 `loop=True` 打开让跨窗口回环边成边；仍为 0 就增大重叠帧或降低 `loop_min_gap` |
+| `point_density_ppm2` 不达标 | `engine.json.stats.points` / `world.json.stats.points` 与 `report/qa.json` 的密度值 | 补点没产出：先看日志里 `dense pass: +N points`。为 0 通常是块内补点（已被禁止）或基线门槛把慢速素材整片挡掉；分块作业补点必须在合并后做一次 |
 | `chunk_merge_reproj` 超 1.5 px | `engine.json.chunked.fusion` 的 `obs_median_after_px`、`moved` | 合并这一层没修好：看 `moved` 是否接近 0（说明点早就对齐）还是明显偏高且没降下来（说明块间对齐有问题，回去查 `chunk_edge_resid`） |
 | 中位重投影 > 2 px | 同上 | 换 COLMAP；native 引擎没有 BA，别指望压到 1 px 以下 |
 | ATE > 5% 轨迹长度 | `pbridge bench` | COLMAP + 更多帧；native 的极限就在这里 |
