@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "pointbridge": {
+      "command": "pbridge",
+      "args": ["mcp"],
+      "env": {
+        "PB_DEFAULT_JOB": "."
+      }
+    }
+  }
+}

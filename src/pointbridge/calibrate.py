@@ -1,0 +1,200 @@
+"""Stage 3 - calibration: gravity, ground, origin, metric scale, world frame.
+
+Output frame:
+
+    X right, Y forward, Z up, right-handed, origin on the ground below the
+    trajectory centroid. Units are metres when a scale anchor is supplied.
+
+Gravity comes from the camera up-vectors of the whole trajectory, which is far
+more stable than any single plane. The ground plane is used when the cloud
+really supports one (enough inliers, all cameras above it); otherwise the floor
+is placed one camera-height below the trajectory and the report says so.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from .cloud import ransac_plane
+from .util import log, rotation_between
+
+
+def _camera_up(R: np.ndarray) -> np.ndarray:
+    # camera +Y points down the image, so world up = R^T @ (0,-1,0)
+    return R.T @ np.array([0.0, -1.0, 0.0])
+
+
+def estimate_gravity(cameras: list[dict]) -> np.ndarray:
+    ups = np.array([_camera_up(np.asarray(c["R"], float)) for c in cameras])
+    ups /= np.linalg.norm(ups, axis=1, keepdims=True) + 1e-12
+    m = ups.mean(0)
+    if np.linalg.norm(m) < 1e-6:
+        return np.array([0.0, 0.0, 1.0])
+    return m / np.linalg.norm(m)
+
+
+def find_ground(P: np.ndarray, up_hint: np.ndarray, diag: float, cam_centers: np.ndarray):
+    """Largest horizontal plane that every camera stands above.
+
+    Repeated RANSAC peels off candidate planes; a candidate must have a normal
+    close to gravity and keep (almost) the whole trajectory above it, which
+    rejects tabletops and ceilings.
+    """
+    thresh = max(0.004 * diag, 1e-6)
+    remaining = P.copy()
+    candidates = []
+    for seed in range(4):
+        n, d, _ = ransac_plane(remaining, thresh, iters=300, seed=seed, min_inliers=20)
+        if n is None or len(remaining) < 30:
+            break
+        if n @ up_hint < 0:
+            n, d = -n, -d
+        align = float(n @ up_hint)
+        mask = np.abs(P @ n - d) < thresh
+        heights = cam_centers @ n - d
+        above = float(np.mean(heights > 0.02 * diag))
+        if align >= np.cos(np.radians(35)) and above >= 0.8:
+            candidates.append((float(mask.sum()), n, d, mask))
+        keep = np.linalg.norm(remaining @ n - d) > thresh
+        remaining = remaining[keep]
+        if len(remaining) < 30:
+            break
+    if not candidates:
+        return None, None, None
+    candidates.sort(key=lambda c: -c[0])
+    _, n, d, mask = candidates[0]
+    return n, d, mask
+
+
+def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | None = None,
+              scale: float | None = None, up_axis: str = "auto",
+              refine_ground: bool = True) -> dict:
+    P = points.astype(np.float64)
+    diag = float(np.linalg.norm(P.max(0) - P.min(0))) or 1.0
+    cam_centers = np.array([c["center"] for c in cameras], float)
+
+    if up_axis == "auto":
+        up_hint = estimate_gravity(cameras)
+        R_align = rotation_between(up_hint, np.array([0.0, 0.0, 1.0]))
+    else:
+        up_hint = np.array({"x": [1, 0, 0], "y": [0, 1, 0], "z": [0, 0, 1]}[up_axis], float)
+        R_align = np.eye(3)
+
+    P1 = (R_align @ P.T).T
+    cams1 = []
+    for c in cameras:
+        R = np.asarray(c["R"], float)
+        cams1.append({**c, "R": R @ R_align.T, "t": np.asarray(c["t"], float).copy()})
+    centers1 = np.array([-np.asarray(c["R"], float).T @ np.asarray(c["t"], float) for c in cams1])
+
+    n_ground, d_ground, mask_ground = find_ground(
+        P1, np.array([0.0, 0.0, 1.0]), diag, centers1)
+    plane_ok = (n_ground is not None and
+                int(mask_ground.sum()) >= max(30, int(0.05 * len(P1))) and
+                float(np.mean(centers1 @ n_ground - d_ground > 0.02 * diag)) >= 0.8)
+
+    if plane_ok:
+        tilt_before = float(np.degrees(np.arccos(np.clip(
+            np.asarray(n_ground) @ up_hint, -1, 1))))
+        # a residual rotation may remain if a fixed axis was requested
+        R_extra = rotation_between(np.asarray(n_ground, float), np.array([0.0, 0.0, 1.0]))
+        P2 = (R_extra @ P1.T).T
+        for c in cams1:
+            c["R"] = np.asarray(c["R"], float) @ R_extra.T
+        centers1 = np.array([-np.asarray(c["R"], float).T @ np.asarray(c["t"], float) for c in cams1])
+        floor_z = float(np.median(P2[mask_ground, 2]))
+        ground_source = "ransac-plane"
+        ground_mask = mask_ground
+    else:
+        R_extra = np.eye(3)
+        P2 = P1
+        floor_z = float(np.percentile(P2[:, 2], 5))
+        # never let one stray point drag the floor down by more than half a height
+        cam_z = float(np.median(centers1[:, 2]))
+        floor_z = max(floor_z, cam_z - 3.0 * (cam_z - floor_z))
+        ground_source = "trajectory-height"
+        ground_mask = np.zeros(len(P2), bool)
+        tilt_before = 0.0
+
+    # origin: ground point below the trajectory centroid
+    cx, cy = centers1[:, 0].mean(), centers1[:, 1].mean()
+    T = np.array([cx, cy, floor_z])
+    P3 = P2 - T
+    for c in cams1:
+        R = np.asarray(c["R"], float)
+        c["t"] = np.asarray(c["t"], float) + R @ T
+        c["center"] = (-R.T @ np.asarray(c["t"], float)).round(8).tolist()
+
+    # scale
+    h_units = float(np.median([c["center"][2] for c in cams1]))
+    if scale is not None:
+        s, source = float(scale), "explicit"
+    elif cam_height is not None and h_units > 0 and plane_ok:
+        # a camera height is only a scale anchor when the plane it is measured
+        # against is a real floor; with a guessed floor the ratio is circular
+        s, source = float(cam_height) / h_units, "camera-height"
+    elif cam_height is not None and h_units > 0:
+        s, source = 1.0, "uncalibrated"
+        log("camera height given but no verified floor: metric scale not derivable, "
+            "units stay in scene units (pass --scale <metres per unit> to force it)",
+            level="warn")
+    else:
+        s, source = 1.0, "uncalibrated"
+    if h_units <= 1e-6:
+        raise RuntimeError("cameras ended up on the ground plane; calibration is degenerate")
+
+    if refine_ground and ground_mask.any():
+        zmed = float(np.median(P3[ground_mask, 2]))
+        P3[:, 2] -= zmed
+        for c in cams1:
+            c["t"] = np.asarray(c["t"], float) + np.asarray(c["R"], float) @ np.array([0, 0, -zmed])
+            c["center"] = (-np.asarray(c["R"], float).T @ np.asarray(c["t"], float)).round(8).tolist()
+
+    if s != 1.0:
+        P4 = P3 * s
+        for c in cams1:
+            c["t"] = np.asarray(c["t"], float) * s
+            c["center"] = (-np.asarray(c["R"], float).T @ np.asarray(c["t"], float)).round(8).tolist()
+    else:
+        P4 = P3
+
+    ground_rms = None
+    if ground_mask.any():
+        ground_rms = float(np.sqrt(np.mean(P4[ground_mask, 2] ** 2)))
+    heights = np.array([c["center"][2] for c in cams1])
+    report = {
+        "frame": {"convention": "X right, Y forward, Z up (right-handed)",
+                  "origin": "ground point under trajectory centroid",
+                  "units": "m" if source != "uncalibrated" else "scene-unit"},
+        "gravity": {
+            "source": ground_source,
+            "up_hint": np.round(np.asarray(up_hint, float), 6).tolist(),
+            "ground_normal": np.round(np.asarray(
+                n_ground if n_ground is not None else [0, 0, 1], float), 6).tolist(),
+            "tilt_deg_before": round(float(tilt_before), 3),
+            "tilt_deg_after": 0.0,
+            "ground_inliers": int(ground_mask.sum()),
+            "ground_inlier_ratio": round(float(ground_mask.mean()), 4),
+            "ground_rms": None if ground_rms is None else round(ground_rms, 5),
+            "ground_plane_after": "z = 0",
+            "verified": bool(plane_ok),
+        },
+        "scale": {
+            "source": source,
+            "factor": round(s, 6),
+            "camera_height_units": round(h_units, 4),
+            "camera_height_m": round(float(cam_height), 3) if cam_height else None,
+            "camera_height_median": round(float(np.median(heights)), 4),
+            "camera_height_spread": round(float(np.std(heights)), 4),
+            "anchored": source != "uncalibrated",
+        },
+        "transform": {"rotation": np.round(R_align @ R_extra, 8).tolist(),
+                      "translation_before_scale": np.round(T, 6).tolist(),
+                      "scale": round(s, 6)},
+    }
+    if source == "uncalibrated" and cam_height is None:
+        log("scale not anchored: pass --cam-height (with a visible floor) or --scale "
+            "for metric output", level="warn")
+    if not plane_ok:
+        log("ground plane unverified: floor placed from trajectory height; "
+            "ground_rms not measurable", level="warn")
+    return {"points": P4, "cameras": cams1, "report": report}

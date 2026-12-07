@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# PointBridge jobs / demo output (large, regenerable)
+demo/
+jobs/
+*.mp4
+*.ply
+*.glb
+*.npz
+*.db
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

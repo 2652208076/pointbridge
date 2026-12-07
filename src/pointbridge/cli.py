@@ -1,0 +1,316 @@
+"""Command line interface. Every command prints machine-readable JSON with --json."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from . import benchmark, pipeline, world
+from .util import VERSION, jload, log
+
+
+def _out(obj, as_json: bool, human: str | None = None) -> None:
+    if as_json or human is None:
+        print(json.dumps(obj, ensure_ascii=False, indent=2, default=_js))
+    else:
+        print(human)
+
+
+def _js(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return float(o) if isinstance(o, np.floating) else int(o)
+    if isinstance(o, Path):
+        return str(o)
+    return str(o)
+
+
+def _fmt_run(s: dict) -> str:
+    lines = [
+        f"job      {s['job']}",
+        f"verdict  {s['verdict']}",
+        f"frames   {s['frames']} keyframes  |  {s['points']} points  |  {s['cameras']} cameras",
+        f"reproj   {s['median_reproj_px']} px median",
+        f"scale    {s['scale']}  ({s['units']})",
+        f"world    {s['trajectory_m']} m trajectory, {s['floor_area_m2']} m2 floor, {s['objects']} clusters",
+        f"time     {s['total_s']} s",
+        f"viewer   {s['files'].get('viewer')}",
+        f"ply      {s['files'].get('ply')}",
+    ]
+    return "\n".join(lines)
+
+
+def _status_text(st: dict) -> str:
+    lines = [f"job {st['job']}  ({st.get('version')})"]
+    for k in pipeline.STAGE_ORDER:
+        v = st["stages"].get(k)
+        if not v:
+            lines.append(f"  {k:<12} -")
+            continue
+        flag = "ok" if v.get("ok") else "failed"
+        stale = "  [stale]" if v.get("stale") else ""
+        lines.append(f"  {k:<12} {flag:<6} {v.get('ms', '?')} ms{stale}")
+    if st.get("summary"):
+        lines.append(f"  -> {st['summary'].get('points')} points, "
+                     f"verdict {st['summary'].get('verdict')}, scale {st['summary'].get('scale')}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="pbridge",
+        description="PointBridge: video -> point cloud -> calibrated, queryable 3D world.",
+        epilog="Run `pbridge mcp` to expose the same operations to an LLM via MCP (stdio).")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON on stdout")
+    p.add_argument("--version", action="version", version=f"pointbridge {VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_job_args(sp):
+        sp.add_argument("job", help="job directory")
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    # run
+    sp = sub.add_parser("run", help="video -> full world (all stages)")
+    sp.add_argument("video")
+    sp.add_argument("job", nargs="?", help="job directory (same as -o)")
+    sp.add_argument("-o", "--out", help="job directory")
+    sp.add_argument("--fps", type=float, default=2.0)
+    sp.add_argument("--max-frames", type=int, default=100)
+    sp.add_argument("--proc-max-dim", type=int, default=960)
+    sp.add_argument("--fov-h", type=float, default=65.0, help="horizontal FOV in degrees")
+    sp.add_argument("--cam-height", type=float, help="camera height above floor (m) -> metric scale")
+    sp.add_argument("--scale", type=float, help="metres per scene unit")
+    sp.add_argument("--voxel", type=float, default=0.06)
+    sp.add_argument("--no-densify", action="store_true")
+    sp.add_argument("--cluster-eps", type=float, default=0.22)
+    sp.add_argument("--title")
+    sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto",
+                    help="reconstruction backend (auto = colmap when installed)")
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    # ingest
+    sp = sub.add_parser("ingest", help="stage 1: keyframes + intrinsics")
+    sp.add_argument("video")
+    sp.add_argument("-o", "--out", dest="job", required=True)
+    sp.add_argument("--fps", type=float, default=2.0)
+    sp.add_argument("--max-frames", type=int, default=100)
+    sp.add_argument("--proc-max-dim", type=int, default=960)
+    sp.add_argument("--fov-h", type=float, default=65.0)
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    # reconstruct
+    sp = sub.add_parser("reconstruct", help="stage 2: sparse SfM")
+    add_job_args(sp)
+    sp.add_argument("--nfeatures", type=int, default=4000)
+    sp.add_argument("--window", type=int, default=6)
+    sp.add_argument("--no-densify", action="store_true")
+    sp.add_argument("--max-points", type=int, default=200_000)
+    sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto")
+
+    # calibrate
+    sp = sub.add_parser("calibrate", help="stage 3: gravity / origin / scale")
+    add_job_args(sp)
+    sp.add_argument("--cam-height", type=float)
+    sp.add_argument("--scale", type=float)
+    sp.add_argument("--up-axis", choices=["auto", "x", "y", "z"], default="auto")
+    sp.add_argument("--no-refine-ground", action="store_true")
+
+    # world
+    sp = sub.add_parser("world", help="stage 4: occupancy / floor plan / objects")
+    add_job_args(sp)
+    sp.add_argument("--voxel", type=float, default=0.06)
+    sp.add_argument("--cluster-eps", type=float, default=0.22)
+    sp.add_argument("--min-object-points", type=int, default=40)
+
+    # export
+    sp = sub.add_parser("export", help="stage 5: PLY/OBJ/GLB/GeoJSON/viewer/QA")
+    add_job_args(sp)
+    sp.add_argument("--title")
+    sp.add_argument("--no-mesh", action="store_true")
+    sp.add_argument("--max-view-points", type=int, default=120_000)
+
+    # status
+    sp = sub.add_parser("status", help="manifest / stage state")
+    add_job_args(sp)
+
+    # query
+    sp = sub.add_parser("query", help="query a finished world")
+    add_job_args(sp)
+    sp.add_argument("--action", choices=["summary", "objects", "height", "clearance", "path"],
+                    default="summary")
+    sp.add_argument("--near", type=float, nargs=3)
+    sp.add_argument("--radius", type=float, default=3.0)
+    sp.add_argument("--label")
+    sp.add_argument("--xy", type=float, nargs=2)
+    sp.add_argument("--a", type=float, nargs=3)
+    sp.add_argument("--b", type=float, nargs=3)
+    sp.add_argument("--limit", type=int, default=20)
+
+    # bench
+    sp = sub.add_parser("bench", help="score a job against ground truth")
+    add_job_args(sp)
+    sp.add_argument("--gt", required=True)
+
+    # demo
+    sp = sub.add_parser("demo", help="synthetic self-test (render + reconstruct + score)")
+    sp.add_argument("-o", "--out", required=True, help="output directory")
+    sp.add_argument("--frames", type=int, default=60)
+    sp.add_argument("--voxel", type=float, default=0.06)
+    sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    # mcp
+    sub.add_parser("mcp", help="run MCP server on stdio")
+
+    # info
+    sub.add_parser("info", help="capabilities, conventions, version")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    js = bool(getattr(args, "json", False))
+
+    try:
+        if args.cmd == "mcp":
+            from .mcp_server import serve
+            return serve()
+
+        if args.cmd == "info":
+            from .mcp_server import TOOLS, INSTRUCTIONS
+            info = {
+                "name": "pointbridge", "version": VERSION,
+                "python": sys.version.split()[0],
+                "frame": "X right, Y forward, Z up (right-handed); origin on ground under trajectory centroid",
+                "units": "metres when scale is anchored (--cam-height / --scale), else scene-units",
+                "stages": pipeline.STAGE_ORDER,
+                "mcp_tools": [t["name"] for t in TOOLS],
+                "instructions": INSTRUCTIONS,
+            }
+            _out(info, True)
+            return 0
+
+        if args.cmd == "run":
+            job_dir = args.out or args.job
+            s = pipeline.run(args.video, job_dir, fps=args.fps, max_frames=args.max_frames,
+                             proc_max_dim=args.proc_max_dim, fov_h=args.fov_h,
+                             cam_height=args.cam_height, scale=args.scale,
+                             voxel=args.voxel, densify=not args.no_densify,
+                             cluster_eps=args.cluster_eps, title=args.title,
+                             engine=args.engine)
+            _out(s, js, _fmt_run(s))
+            return 0
+
+        if args.cmd == "ingest":
+            r = pipeline.ingest(args.video, args.job, fps=args.fps, max_frames=args.max_frames,
+                                proc_max_dim=args.proc_max_dim, fov_h=args.fov_h)
+            _out(r, js, f"job {r['job']}\nkeyframes {r['frames']} @ "
+                        f"{r['proc']['width']}x{r['proc']['height']}\nintrinsics {r['intrinsics']}")
+            return 0
+
+        if args.cmd == "reconstruct":
+            r = pipeline.reconstruct(args.job, nfeatures=args.nfeatures, window=args.window,
+                                      densify=not args.no_densify, max_points=args.max_points,
+                                      engine=args.engine)
+            _out(r, js, f"points {r['points']}  cameras {r['cameras']}  "
+                        f"median reproj {r['median_reproj_px']} px  "
+                        f"registered {r['registered_ratio'] * 100:.0f}%")
+            return 0
+
+        if args.cmd == "calibrate":
+            r = pipeline.calibrate(args.job, cam_height=args.cam_height, scale=args.scale,
+                                    up_axis=args.up_axis,
+                                    refine_ground=not args.no_refine_ground)
+            txt = (f"scale {r['scale']['source']} (x{r['scale']['factor']})  "
+                   f"units {r['frame']['units']}\n"
+                   f"ground {r['gravity']['ground_inliers']} inliers, rms {r['gravity']['ground_rms']} m, "
+                   f"tilt fixed {r['gravity']['tilt_deg_before']} deg")
+            _out(r, js, txt)
+            return 0
+
+        if args.cmd == "world":
+            r = pipeline.world_model(args.job, voxel=args.voxel, cluster_eps=args.cluster_eps,
+                                      min_object_points=args.min_object_points)
+            st = r["stats"]
+            _out(r, js, f"occupied voxels {st['occupied_voxels']} @ {st['voxel_m']} m\n"
+                        f"floor {st['floor_area_m2']} m2, objects {st['objects']}, "
+                        f"extent {st['extent_m']}")
+            return 0
+
+        if args.cmd == "export":
+            r = pipeline.export(args.job, title=args.title, mesh=not args.no_mesh,
+                                 max_view_points=args.max_view_points)
+            _out(r, js, "\n".join(f"{k:<10} {v}" for k, v in r["files"].items()) +
+                        f"\nqa {r['qa']['verdict']}")
+            return 0
+
+        if args.cmd == "status":
+            st = pipeline.status(args.job)
+            _out(st, js, _status_text(st))
+            return 0
+
+        if args.cmd == "query":
+            W = pipeline.load_world(args.job)
+            wm = {**W["model"], "occupancy": W["occ"]}
+            if args.action == "summary":
+                r = world.q_summary(wm)
+            elif args.action == "objects":
+                r = world.q_objects(W["model"], near=args.near, radius=args.radius,
+                                     label=args.label, limit=args.limit)
+            elif args.action == "height":
+                if not args.xy:
+                    raise SystemExit("--xy X Y is required for action=height")
+                r = world.q_height(W["points"], args.xy[0], args.xy[1], args.radius)
+            elif args.action == "clearance":
+                if not args.a or not args.b:
+                    raise SystemExit("--a X Y Z and --b X Y Z are required for action=clearance")
+                r = world.q_clearance(wm, args.a, args.b)
+            else:
+                r = {"cameras": len(W["model"]["layers"]["trajectory"]),
+                     "trajectory": W["model"]["layers"]["trajectory"][:8]}
+            _out(r, js)
+            return 0
+
+        if args.cmd == "bench":
+            r = benchmark.score_job(args.job, args.gt)
+            _out(r, js, f"ATE(sim) {r['metric']['ate_rmse_m']} m  "
+                        f"rel {r['metric']['relative_error_pct']}%  "
+                        f"scale x{r['metric']['similarity_scale']}")
+            return 0
+
+        if args.cmd == "demo":
+            from . import synthetic
+            out = Path(args.out).expanduser().resolve()
+            out.mkdir(parents=True, exist_ok=True)
+            vid = out / "demo_scene.mp4"
+            synthetic.make_scene_video(vid, n_frames=args.frames,
+                                        ground_truth=out / "demo_ground_truth.json")
+            job = out / "demo_job"
+            s = pipeline.run(vid, job, scale=1.0, voxel=args.voxel)
+            sc = benchmark.score_job(job, out / "demo_ground_truth.json")
+            r = {"summary": s, "benchmark": sc, "video": str(vid)}
+            _out(r, js, _fmt_run(s) + f"\nATE {sc['metric']['ate_rmse_m']} m "
+                                                f"(scale x{sc['metric']['similarity_scale']})")
+            return 0
+
+        raise SystemExit(f"unknown command {args.cmd}")
+    except KeyboardInterrupt:
+        log("interrupted", level="warn")
+        return 130
+    except Exception as e:
+        import traceback
+        log(f"error: {e}", level="err")
+        if os.environ.get("PB_DEBUG"):
+            traceback.print_exc()
+        if js:
+            print(json.dumps({"ok": False, "error": str(e), "type": type(e).__name__},
+                             ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,324 @@
+"""MCP server (stdio, JSON-RPC 2.0) exposing the pipeline as tools.
+
+Protocol: one JSON object per line on stdin/stdout, notifications are ignored,
+diagnostics go to stderr. No third-party MCP SDK required.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+from . import pipeline, world
+from . import benchmark, synthetic
+from .util import VERSION, jload, log
+
+SERVER_NAME = "pointbridge"
+INSTRUCTIONS = (
+    "PointBridge turns a video into a calibrated, software-readable 3D world "
+    "(point cloud + occupancy + floor plan + object clusters).\n"
+    "Workflow: pb_run(video) does everything. For control, run the stage tools in order: "
+    "pb_ingest -> pb_reconstruct -> pb_calibrate -> pb_world_model -> pb_export, checking "
+    "pb_status between steps.\n"
+    "Units are scene-units unless pb_calibrate receives cam_height (metres) or scale. "
+    "Object labels are geometric heuristics, not semantic recognition. "
+    "Re-running an early stage marks later stages stale - check status before trusting files."
+)
+
+TOOLS = [
+    {
+        "name": "pb_run",
+        "description": "One-shot: video file -> calibrated point-cloud world + exports. "
+                       "Returns job dir, QA verdict, stats and artifact paths.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video": {"type": "string", "description": "absolute path to mp4/mov/avi"},
+                "out": {"type": "string", "description": "job directory (created if missing)"},
+                "fps": {"type": "number", "description": "keyframes per second to sample (default 2)"},
+                "max_frames": {"type": "integer", "description": "cap on keyframes (default 100)"},
+                "fov_h": {"type": "number", "description": "horizontal FOV of the lens in degrees (default 65)"},
+                "cam_height": {"type": "number", "description": "camera height above the floor in metres; anchors metric scale"},
+                "scale": {"type": "number", "description": "metres per scene-unit override"},
+                "voxel": {"type": "number", "description": "occupancy voxel size in metres (default 0.06)"},
+                "densify": {"type": "boolean", "description": "extra guided triangulation pass (default true)"},
+                "engine": {"type": "string", "enum": ["auto", "native", "colmap"],
+                           "description": "reconstruction backend; auto = COLMAP if pycolmap is installed"},
+            },
+            "required": ["video"],
+        },
+    },
+    {
+        "name": "pb_ingest",
+        "description": "Stage 1. Decode the video and keep sharp, moving keyframes; derives intrinsics "
+                       "from the horizontal FOV.",
+        "inputSchema": {"type": "object",
+                        "properties": {"video": {"type": "string"}, "job": {"type": "string"},
+                                       "fps": {"type": "number"}, "max_frames": {"type": "integer"},
+                                       "proc_max_dim": {"type": "integer"}, "fov_h": {"type": "number"}},
+                        "required": ["video", "job"]},
+    },
+    {
+        "name": "pb_reconstruct",
+        "description": "Stage 2. Structure from motion: pycolmap/COLMAP with bundle adjustment when "
+                       "available, otherwise the built-in ORB + PnP engine. Returns point/camera "
+                       "counts and median reprojection error.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"}, "nfeatures": {"type": "integer"},
+                                       "window": {"type": "integer"}, "densify": {"type": "boolean"},
+                                       "max_points": {"type": "integer"},
+                                       "engine": {"type": "string",
+                                                  "enum": ["auto", "native", "colmap"]}},
+                        "required": ["job"]},
+    },
+    {
+        "name": "pb_calibrate",
+        "description": "Stage 3. Gravity/ground alignment, origin at the floor under the trajectory, and "
+                       "metric scale from cam_height or an explicit scale factor. Output frame is Z-up, "
+                       "Y-forward, X-right.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"},
+                                       "cam_height": {"type": "number"},
+                                       "scale": {"type": "number"},
+                                       "up_axis": {"type": "string", "enum": ["auto", "x", "y", "z"]},
+                                       "refine_ground": {"type": "boolean"}},
+                        "required": ["job"]},
+    },
+    {
+        "name": "pb_world_model",
+        "description": "Stage 4. Voxel occupancy with free-space carving, floor-plan polygon, object "
+                       "clusters with geometric labels. Returns world statistics.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"}, "voxel": {"type": "number"},
+                                       "cluster_eps": {"type": "number"},
+                                       "min_object_points": {"type": "integer"}},
+                        "required": ["job"]},
+    },
+    {
+        "name": "pb_export",
+        "description": "Stage 5. Writes PLY/OBJ/GLB (points + marching-cubes mesh), GeoJSON floor plan, "
+                       "objects CSV, a dependency-free WebGL viewer HTML, and the QA report.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"}, "title": {"type": "string"},
+                                       "mesh": {"type": "boolean"},
+                                       "max_view_points": {"type": "integer"}},
+                        "required": ["job"]},
+    },
+    {
+        "name": "pb_status",
+        "description": "Read manifest: which stages ran, timings, stale flags, summary and artifacts.",
+        "inputSchema": {"type": "object", "properties": {"job": {"type": "string"}},
+                        "required": ["job"]},
+    },
+    {
+        "name": "pb_query",
+        "description": "Query a finished world: summary, objects near a point, height at (x,y), or "
+                       "straight-line clearance between two points.",
+        "inputSchema": {"type": "object",
+                        "properties": {
+                            "job": {"type": "string"},
+                            "action": {"type": "string",
+                                       "enum": ["summary", "objects", "height", "clearance", "path"]},
+                            "near": {"type": "array", "items": {"type": "number"}},
+                            "radius": {"type": "number"},
+                            "label": {"type": "string"},
+                            "x": {"type": "number"}, "y": {"type": "number"},
+                            "a": {"type": "array", "items": {"type": "number"}},
+                            "b": {"type": "array", "items": {"type": "number"}},
+                            "limit": {"type": "integer"}},
+                        "required": ["job", "action"]},
+    },
+    {
+        "name": "pb_list_jobs",
+        "description": "List pointbridge jobs (manifest.json found) under a directory.",
+        "inputSchema": {"type": "object", "properties": {"root": {"type": "string"}}},
+    },
+    {
+        "name": "pb_demo",
+        "description": "Self-test: renders a synthetic textured room with a known trajectory, runs the "
+                       "full pipeline and scores the reconstruction (ATE, scale error). Use it to verify "
+                       "the installation or to calibrate expectations before using real footage.",
+        "inputSchema": {"type": "object",
+                        "properties": {"out": {"type": "string"}, "n_frames": {"type": "integer"},
+                                       "voxel": {"type": "number"}},
+                        "required": ["out"]},
+    },
+    {
+        "name": "pb_bench",
+        "description": "Score an existing job against a ground-truth JSON (synthetic.py format).",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"}, "gt": {"type": "string"}},
+                        "required": ["job", "gt"]},
+    },
+]
+
+
+# ------------------------------------------------------------------ dispatch
+def _run_all(a: dict) -> dict:
+    return pipeline.run(a["video"], a.get("out"), fps=a.get("fps", 2.0),
+                        max_frames=a.get("max_frames", 100),
+                        proc_max_dim=a.get("proc_max_dim", 960),
+                        fov_h=a.get("fov_h", 65.0), cam_height=a.get("cam_height"),
+                        scale=a.get("scale"), voxel=a.get("voxel", 0.06),
+                        densify=a.get("densify", True),
+                        cluster_eps=a.get("cluster_eps", 0.22),
+                        engine=a.get("engine", "auto"))
+
+
+def _query(a: dict) -> dict:
+    job = Path(a["job"]).expanduser().resolve()
+    W = pipeline.load_world(job)
+    action = a["action"]
+    if action == "summary":
+        return world.q_summary({**W["model"], "occupancy": W["occ"]})
+    if action == "objects":
+        return world.q_objects(W["model"], near=a.get("near"), radius=a.get("radius", 3.0),
+                               label=a.get("label"), limit=a.get("limit", 20))
+    if action == "height":
+        return world.q_height(W["points"], float(a["x"]), float(a["y"]), a.get("radius", 0.35))
+    if action == "clearance":
+        return world.q_clearance({**W["model"], "occupancy": W["occ"]}, a["a"], a["b"])
+    if action == "path":
+        return {"cameras": len(W["model"]["layers"]["trajectory"]),
+                "trajectory": W["model"]["layers"]["trajectory"][:8]}
+    raise ValueError(f"unknown action: {action}")
+
+
+def _demo(a: dict) -> dict:
+    out = Path(a["out"]).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    vid = out / "demo_scene.mp4"
+    gt = synthetic.make_scene_video(vid, n_frames=a.get("n_frames", 60),
+                                    ground_truth=out / "demo_ground_truth.json")
+    job = out / "demo_job"
+    # the synthetic clip is rendered with the same FOV the pipeline assumes, so\n    # the reconstruction is metric by construction: anchor the scale explicitly\n    summary = pipeline.run(vid, job, scale=1.0, voxel=a.get("voxel", 0.06))
+    score = benchmark.score_job(job, out / "demo_ground_truth.json")
+    return {"summary": summary, "benchmark": score,
+            "video": str(vid), "ground_truth": str(out / "demo_ground_truth.json")}
+
+
+def _jobs(a: dict) -> dict:
+    root = Path(a.get("root") or Path.cwd()).expanduser().resolve()
+    found = []
+    for p in sorted(root.glob("*/manifest.json")):
+        try:
+            m = jload(p)
+            found.append({"job": str(p.parent), "created": m.get("created"),
+                          "summary": m.get("summary")})
+        except Exception:
+            continue
+    return {"root": str(root), "count": len(found), "jobs": found[-30:]}
+
+
+DISPATCH = {
+    "pb_run": _run_all,
+    "pb_ingest": lambda a: pipeline.ingest(a["video"], a["job"], fps=a.get("fps", 2.0),
+                                           max_frames=a.get("max_frames", 100),
+                                           proc_max_dim=a.get("proc_max_dim", 960),
+                                           fov_h=a.get("fov_h", 65.0)),
+    "pb_reconstruct": lambda a: pipeline.reconstruct(
+        a["job"], nfeatures=a.get("nfeatures", 4000), window=a.get("window", 6),
+        densify=a.get("densify", True), max_points=a.get("max_points", 200_000),
+        engine=a.get("engine", "auto")),
+    "pb_calibrate": lambda a: pipeline.calibrate(
+        a["job"], cam_height=a.get("cam_height"), scale=a.get("scale"),
+        up_axis=a.get("up_axis", "auto"), refine_ground=a.get("refine_ground", True)),
+    "pb_world_model": lambda a: pipeline.world_model(
+        a["job"], voxel=a.get("voxel", 0.06), cluster_eps=a.get("cluster_eps", 0.22),
+        min_object_points=a.get("min_object_points", 40)),
+    "pb_export": lambda a: pipeline.export(
+        a["job"], title=a.get("title"), mesh=a.get("mesh", True),
+        max_view_points=a.get("max_view_points", 120_000)),
+    "pb_status": lambda a: pipeline.status(a["job"]),
+    "pb_query": _query,
+    "pb_list_jobs": _jobs,
+    "pb_demo": _demo,
+    "pb_bench": lambda a: benchmark.score_job(a["job"], a["gt"]),
+}
+
+
+def _jsonable(o):
+    if isinstance(o, dict):
+        return {k: _jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_jsonable(v) for v in o]
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return float(o) if isinstance(o, np.floating) else int(o)
+    if isinstance(o, Path):
+        return str(o)
+    return o
+
+
+def handle(msg: dict) -> dict | None:
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method is None:
+        return None
+    if method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": VERSION},
+            "instructions": INSTRUCTIONS}}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"resources": []}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"prompts": []}}
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        fn = DISPATCH.get(name)
+        if fn is None:
+            return {"jsonrpc": "2.0", "id": mid,
+                    "error": {"code": -32601, "message": f"unknown tool: {name}"}}
+        try:
+            result = _jsonable(fn(args))
+            text = json.dumps(result, ensure_ascii=False, indent=2)
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": text}],
+                "isError": False}}
+        except Exception as e:  # surface failures to the model, not to a crash
+            log(f"tool {name} failed: {e}", level="err")
+            log(traceback.format_exc(), level="err")
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}],
+                "isError": True}}
+    return {"jsonrpc": "2.0", "id": mid,
+            "error": {"code": -32601, "message": f"method not found: {method}"}}
+
+
+def serve() -> int:
+    log(f"MCP server '{SERVER_NAME}' {VERSION} on stdio")
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as e:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None,
+                                         "error": {"code": -32700, "message": f"parse error: {e}"}}) + "\n")
+            sys.stdout.flush()
+            continue
+        try:
+            resp = handle(msg)
+        except Exception as e:
+            log(f"handler crashed: {e}", level="err")
+            resp = {"jsonrpc": "2.0", "id": msg.get("id"),
+                    "error": {"code": -32603, "message": str(e)}}
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0

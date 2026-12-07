@@ -1,0 +1,184 @@
+"""Optional COLMAP engine (pycolmap) for Stage 2.
+
+The native engine has no dependencies and runs anywhere; COLMAP adds proper
+bundle adjustment and therefore noticeably better camera trajectories. Select
+with `--engine colmap`, or `auto` (COLMAP when importable, native otherwise).
+
+COLMAP writes its log stream straight to file descriptor 1, which would corrupt
+the MCP channel on stdout, so every call is wrapped to keep fd 1 pointed at
+fd 2 while it runs.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+from contextlib import contextmanager
+from pathlib import Path
+
+import numpy as np
+
+from .util import log
+
+
+def available() -> bool:
+    try:
+        import pycolmap  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+@contextmanager
+def _fd1_to_stderr():
+    try:
+        saved = os.dup(1)
+    except OSError:
+        yield
+        return
+    try:
+        os.dup2(2, 1)
+        yield
+    finally:
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, workdir: Path, *,
+                max_features: int = 8000, exhaustive: bool | None = None,
+                refine_intrinsics: bool = False) -> dict:
+    import pycolmap
+
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    db = workdir / "database.db"
+    model_dir = workdir / "sparse"
+    for p in (db,):
+        if p.exists():
+            p.unlink()
+    if model_dir.exists():
+        shutil.rmtree(model_dir)
+    model_dir.mkdir(parents=True)
+
+    names = [f["file"] for f in frames]
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+
+    reader = pycolmap.ImageReaderOptions()
+    reader.camera_model = "PINHOLE"
+    reader.camera_params = f"{fx},{fy},{cx},{cy}"
+
+    fx_opts = pycolmap.FeatureExtractionOptions()
+    fx_opts.sift.max_num_features = max_features
+    fx_opts.sift.estimate_affine_shape = False
+    fx_opts.sift.domain_size_pooling = False
+
+    pair_opts = pycolmap.FeatureMatchingOptions()
+    pair_opts.guided_matching = True
+    pair_opts.sift.max_ratio = 0.85
+
+    mapper = pycolmap.IncrementalPipelineOptions()
+    mapper.ba_refine_focal_length = bool(refine_intrinsics)
+    mapper.ba_refine_principal_point = False
+    mapper.extract_colors = True
+    mapper.multiple_models = False
+    mapper.min_num_matches = 15
+
+    with _fd1_to_stderr():
+        pycolmap.extract_features(str(db), str(frames_dir), names,
+                                  camera_mode=pycolmap.CameraMode.SINGLE,
+                                  reader_options=reader, extraction_options=fx_opts)
+        use_exhaustive = exhaustive if exhaustive is not None else len(frames) <= 80
+        if use_exhaustive:
+            pycolmap.match_exhaustive(str(db), matching_options=pair_opts)
+        else:
+            seq = pycolmap.SequentialPairingOptions()
+            seq.overlap = 12
+            seq.loop_detection = False
+            pycolmap.match_sequential(str(db), pairing_options=seq,
+                                      matching_options=pair_opts)
+        recs = pycolmap.incremental_mapping(str(db), str(frames_dir), str(model_dir), mapper)
+
+    if not recs:
+        raise RuntimeError("COLMAP found no reconstruction; try more frames or 'native' engine")
+    rec = max(recs.values(), key=lambda r: r.num_reg_images())
+    return convert(rec, frames)
+
+
+def convert(rec, frames: list[dict]) -> dict:
+    """Map a pycolmap.Reconstruction onto the pipeline's sparse structures."""
+    import pycolmap
+
+    # ---- convert to the pipeline's structures
+    name_to_frame = {f["file"]: f["id"] for f in frames}
+    images = list(rec.images.values())
+    cams = []
+    for im in images:
+        if not im.has_pose:
+            continue
+        fid = name_to_frame.get(im.name)
+        if fid is None:
+            continue
+        cw = im.cam_from_world
+        if callable(cw):
+            cw = cw()
+        M = np.asarray(cw.matrix(), float)
+        M = M[:3, :4]
+        R, t = M[:, :3], M[:, 3]
+        cams.append({"frame": fid, "file": im.name, "time": frames[fid]["t"],
+                     "kps": int(im.num_points2D() if callable(im.num_points2D) else im.num_points2D),
+                     "R": np.round(R, 8).tolist(),
+                     "t": np.round(t, 8).tolist(),
+                     "center": np.round(-R.T @ t, 8).tolist(),
+                     "n_points": int(im.num_points3D)})
+    cams.sort(key=lambda c: c["frame"])
+
+    P, C, E, T, OP, OF = [], [], [], [], [], []
+    for pid, p in sorted(rec.points3D.items()):
+        X = np.asarray(p.xyz, float)
+        col = np.asarray(p.color, np.uint8).ravel()
+        if col.size < 3:
+            col = np.array([200, 200, 200], np.uint8)
+        views, xys = [], []
+        for el in p.track.elements:
+            im = rec.images[el.image_id]
+            fid = name_to_frame.get(im.name)
+            if fid is None:
+                continue
+            xy = np.asarray(im.points2D[el.point2D_idx].xy, float)
+            views.append(fid)
+            xys.append(xy)
+        if len(views) < 2:
+            continue
+        out_id = len(P)
+        P.append(X)
+        C.append(col[:3])
+        has_err = p.has_error() if callable(p.has_error) else p.has_error
+        E.append(float(p.error) if has_err else float("nan"))
+        T.append(len(views))
+        OP.extend([out_id] * len(views))
+        OF.extend(views)
+
+    if not P:
+        raise RuntimeError("COLMAP reconstruction had no multi-view points")
+
+    P = np.asarray(P, float)
+    C = np.asarray(C, np.uint8)
+    E = np.asarray(E, float)
+    if not np.isfinite(E).any():
+        E[:] = 0.0
+    T = np.asarray(T, np.int32)
+    K_out = np.asarray(rec.cameras[list(rec.cameras.keys())[0]].calibration_matrix(), float)
+    stats = {
+        "median": float(np.nanmedian(E)), "mean": float(np.nanmean(E)),
+        "p90": float(np.nanpercentile(E, 90)), "n": int(np.isfinite(E).sum()),
+        "registered": len(cams), "frames": len(frames),
+        "points": int(len(P)), "mean_track_len": float(T.mean()),
+        "fraction_track3plus": float((T >= 3).mean()),
+        "retired": int(len(rec.points3D) - len(P)),
+        "tracks": int(len(rec.points3D)),
+        "engine": f"colmap {pycolmap.__version__}",
+    }
+    log(f"colmap: {stats['registered']}/{stats['frames']} cameras, {stats['points']} points, "
+        f"median reproj {stats['median']:.2f} px")
+    return {"points": P, "colors": C, "errors": E, "track_len": T,
+            "cameras": cams, "K": K_out, "stats": stats,
+            "obs_pid": np.asarray(OP, np.int32), "obs_frame": np.asarray(OF, np.int32)}

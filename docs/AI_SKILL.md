@@ -1,0 +1,85 @@
+# PointBridge · 给大模型的使用手册
+
+这份文档是写给**要通过 MCP 或 CLI 操作 PointBridge 的模型**的：什么时候跑哪一步、参数怎么选、看到什么结果该退回去改什么、什么时候必须停下来问人。
+
+## 0. 先确认三件事
+
+1. `pb_status` 或 `pbridge status <job>`：这个作业跑到哪一步、后续是否 `stale`。
+2. 单位：`world.json` 的 `frame.units` 是 `m` 还是 `scene-unit`。**不是 `m` 就不要把数字说成米。**
+3. 结论：`report/qa.json` 的 `verdict` 是 pass / warn / fail，以及哪几项没通过。
+
+## 1. 三条主线
+
+### A. 从零开始（手里只有视频）
+
+```
+pb_run(video="./clip.mp4", out="./job", cam_height=1.45, voxel=0.08)
+```
+- `cam_height`：拍摄者眼睛到地面的高度（米）。这是最常用的尺度锚点；不知道就别传，工具会保持 scene-unit。
+- `fov_h`：镜头水平视场角，默认 65°。手机主摄约 65–70°，广角约 75–90°，运动相机可到 120°。**这个值错了，重建会在同一个尺度上整体偏大或偏小。**
+- `voxel`：占据栅格边长（米）。室内 0.06–0.10 合适；想跑导航用 0.05。
+- 需要更准的位姿时加 `engine="colmap"`（要求环境里装了 pycolmap）。
+
+### B. 分阶段调参（一步不满意就只重跑那一步）
+
+```
+pb_ingest(video, job, fps=2, max_frames=60)        # 帧太少/太糊 → 提高 fps、放宽 max_frames
+pb_reconstruct(job, engine="colmap")               # 位姿漂 → 换 COLMAP；点太少 → densify=true
+pb_calibrate(job, cam_height=1.45)                 # 尺度/地面不对 → 调 cam_height，或直接给 scale
+pb_world_model(job, voxel=0.08, cluster_eps=0.22)  # 对象碎成一片 → 调大 cluster_eps
+pb_export(job, mesh=true)                          # 只想要点云 → mesh=false
+```
+
+重跑 `pb_ingest` 之后，`reconstruct/calibrate/world/export` 全部变 `stale`；必须按顺序重跑，别拿旧文件交差。
+
+### C. 只查询（世界模型已经好了）
+
+```
+pb_query(job, action="summary")
+pb_query(job, action="objects", near=[0,0], radius=3, label="table-or-desk")
+pb_query(job, action="height", x=1.2, y=0.4)
+pb_query(job, action="clearance", a=[0,0,0.5], b=[3,2,0.5])
+pb_query(job, action="path")
+```
+
+`clearance` 返回两点间直线上的最小净空，用来判断"这条缝能不能过"。
+
+## 2. 参数决策表
+
+| 现象 | 先看什么 | 怎么改 |
+|---|---|---|
+| 帧数 < 15 | `stage1_ingest.json` 的 `frames` 与 `rejected` | 提高 `fps`，提高 `max_frames`，或重拍（走慢点、别转身太快） |
+| 注册率 < 60% | `median_reprojection_px`、`registered_ratio` | 换 `engine="colmap"`；纹理太少就补拍 |
+| 中位重投影 > 2 px | 同上 | 换 COLMAP；native 引擎没有 BA，别指望压到 1 px 以下 |
+| ATE > 5% 轨迹长度 | `pbridge bench` | COLMAP + 更多帧；native 的极限就在这里 |
+| `ground_plane: unverified` | `calibration.json.gravity` | 低纹理地板采不到点是常态：改 `--scale` 直接钉尺度，或补拍地板（俯角 30–45°、慢移） |
+| `floor_area` 明显大于户型 | `world.json.stats.extent_oriented_m` | 提高 `core_trim`；检查点云是否有穿墙点 |
+| 对象数量暴涨 | `objects.json` | 调大 `cluster_eps`（0.22 → 0.35），或调高 `min_object_points` |
+| 网格是空的 | `export` 的 `mesh` 统计 | 占据栅格太稀：减小 `voxel`，或先补点 |
+
+## 3. 说话方式（避免误导用户）
+
+- 点云是**稀疏重建**：不要说"扫描得到毫米级模型"。
+- 对象标签来自尺寸启发式：不要说"识别出了桌子"，要说"有一个约 1.1×1.1×0.7 m 的簇，按尺寸判为桌类候选"。
+- 单位不是 `m` 时，所有尺寸都要带单位后缀 `su`，并主动说明"缺少尺度锚点"。
+- QA 是 `warn` 时，把没过的检查项**原样告诉用户**，不要自己下"没问题"的结论。
+
+## 4. 什么时候必须停下来问人
+
+1. 需要真实的米制结果，但地面不可验证、用户也没给 `cam_height` / `scale`；
+2. 视频里明显有多个不连通的场景（走过了两个房间），而工具只支持单序列；
+3. 用户要求"识别物体类别"——超出本工具的语义能力，需要外部检测模型；
+4. 需要在同一坐标系里合并多段视频——当前不支持，别硬拼。
+
+## 5. 一次典型的完整对话
+
+> 用户：这段手机拍的房间视频，帮我建个能进 Unity 的模型，房间大概 3 米高。
+
+```
+pb_run(video="/abs/room.mp4", out="/abs/job_room", cam_height=1.45, voxel=0.08)
+pb_status(job="/abs/job_room")                       # 确认 export ok、无 stale
+pb_query(job="/abs/job_room", action="summary")      # 拿到 9.3 × 9.3 × 2.6（若单位为 m）
+pb_export(job="/abs/job_room", mesh=true)            # 需要三角面时
+```
+
+回报用户时给三样东西：`export/scene_mesh.glb`（引擎可直接读）、`view/scene_viewer.html`（人眼先看一遍）、`report/qa.md`（哪些没达标）。
