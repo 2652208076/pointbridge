@@ -126,7 +126,7 @@ def render_html(d: dict) -> str:
     ps = d["point_stats"]
     kv = []
     if ps:
-        kv.append(("点数", f"{ps.get('points', 0):,}"))
+        kv.append(("世界点云", f"{ps.get('points', 0):,}"))
         kv.append(("点密度", f"{ps.get('density_ppm2', 0)} /m²"))
         kv.append(("地面面积", f"{ps.get('floor_area_m2', '-')} m²"))
         ext = ps.get("extent_m") or []
@@ -134,8 +134,9 @@ def render_html(d: dict) -> str:
             kv.append(("包围盒", f"{ext[0]}×{ext[1]}×{ext[2]} m"))
     es = d["engine_stats"]
     if es:
+        kv.insert(0, ("稀疏点云", f"{es.get('points', 0):,}"))
         kv.append(("注册相机", f"{es.get('registered', '-')}/{es.get('frames', d['frames'])}"))
-        kv.append(("中位重投影", f"{es.get('median', '-')} px"))
+        kv.append(("中位重投影", f"{float(es.get('median', 0) or 0):.2f} px"))
     rows = []
     for c in d["checks"]:
         mark = "<span class='ok'>通过</span>" if c["ok"] else "<span class='no'>需注意</span>"
