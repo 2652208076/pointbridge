@@ -158,33 +158,25 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
         def piece(sub_frames, frames_dir, Kx, **kw):
             counter["k"] += 1
             sub = job / "colmap" / f"chunk{counter['k']:02d}"
-            lp, lstat = None, None
-            if loop_closure:
-                # 块内只做顺序匹配，"绕回来"的帧对（例如掉头回看起点）永远配不上，
-                # 补一轮远邻检索 + 几何验证，把验过的对子交给 COLMAP 一起优化
-                res = loop.detect(sub_frames, frames_dir, min_gap=loop_min_gap)
-                lstat = {"candidates": res["candidates"], "verified": res["verified"],
-                         "pairs": [{"i": p["i"], "j": p["j"], "inliers": p["inliers"],
-                                    "sim": p["sim"], "pts_a": p["pts_a"], "pts_b": p["pts_b"]}
-                                   for p in res["pairs"]]}
-                if res["pairs"]:
-                    lp = [(sub_frames[p["i"]]["file"], sub_frames[p["j"]]["file"])
-                          for p in res["pairs"]]
             # 分块内强制顺序匹配：块内帧是时间连续的，穷举配对 O(n^2) 在
-            # 60 帧以上的块里会拖到分钟级，而顺序匹配的 12 帧重叠已经足够
-            out = engine_colmap.reconstruct(sub_frames, frames_dir, Kx, sub,
-                                            exhaustive=False, loop_pairs=lp)
-            if lstat:
-                out["stats"]["loop"] = lstat
-            return out
+            # 60 帧以上的块里会拖到分钟级，而顺序匹配的 12 帧重叠已经足够。
+            # loop_pairs 由 chunked 按窗口筛好塞进 kw（块内重访当额外匹配）；
+            # nfeatures/window 这些是 native 引擎的参数，COLMAP 不认，必须滤掉
+            return engine_colmap.reconstruct(sub_frames, frames_dir, Kx, sub,
+                                            exhaustive=False,
+                                            loop_pairs=kw.get("loop_pairs"))
 
         engine_fn = piece if eng == "colmap" else None
         if eng == "colmap" and not engine_colmap.available():
             raise RuntimeError("engine=colmap requested but pycolmap is not importable")
+        # 回环检测在整条序列上做一次：块内用、跨块也用，避免每块重复扫
+        loop_global = (loop.detect(meta["frames"], job / "frames", min_gap=loop_min_gap)
+                       if loop_closure else None)
         out = chunked.reconstruct(meta["frames"], job / "frames", K, chunk=chunk,
                                   overlap=chunk_overlap, engine=eng,
                                   engine_fn=engine_fn, nfeatures=nfeatures,
-                                  window=window, densify=densify)
+                                  window=window, densify=densify,
+                                  loop_global=loop_global)
         eng = out["stats"]["engine"]
     elif eng == "colmap":
         try:
@@ -516,7 +508,7 @@ def qa_report(job: str | Path, *, stats: dict | None = None, gates: dict | None 
         add("chunk_windows_used", f"{used}/{total}", used == total,
             "windows that survived graph alignment (dropped windows are not merged)")
         add("chunk_edges", int(len(ch.get("chunk_edges") or [])), True,
-            f"shared-frame edges in the chunk graph ({ch.get('graph_iterations', 0)} refinement passes)")
+            f"edges in the chunk graph, shared frames or cross-window loop ({ch.get('graph_iterations', 0)} refinement passes)")
         worst = float(ch.get("max_edge_resid_frac", 0.0))
         add("chunk_edge_resid", f"{worst * 100:.1f}%", worst <= G["max_chunk_edge_resid_frac"],
             f"worst overlap residual across the chunk graph (gate <= "

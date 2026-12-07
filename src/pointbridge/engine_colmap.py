@@ -155,7 +155,7 @@ def convert(rec, frames: list[dict]) -> dict:
                      "n_points": int(im.num_points3D)})
     cams.sort(key=lambda c: c["frame"])
 
-    P, C, E, T, OP, OF = [], [], [], [], [], []
+    P, C, E, T, OP, OF, OXY = [], [], [], [], [], [], []
     for pid, p in sorted(rec.points3D.items()):
         X = np.asarray(p.xyz, float)
         col = np.asarray(p.color, np.uint8).ravel()
@@ -180,6 +180,8 @@ def convert(rec, frames: list[dict]) -> dict:
         T.append(len(views))
         OP.extend([out_id] * len(views))
         OF.extend(views)
+        # 观测的像素坐标：跨窗口回环要靠它把 2D-3D 对上，做 PnP 解 Sim3
+        OXY.extend(xys)
 
     if not P:
         raise RuntimeError("COLMAP reconstruction had no multi-view points")
@@ -205,4 +207,5 @@ def convert(rec, frames: list[dict]) -> dict:
         f"median reproj {stats['median']:.2f} px")
     return {"points": P, "colors": C, "errors": E, "track_len": T,
             "cameras": cams, "K": K_out, "stats": stats,
-            "obs_pid": np.asarray(OP, np.int32), "obs_frame": np.asarray(OF, np.int32)}
+            "obs_pid": np.asarray(OP, np.int32), "obs_frame": np.asarray(OF, np.int32),
+            "obs_xy": np.asarray(OXY, np.float32).reshape(-1, 2)}

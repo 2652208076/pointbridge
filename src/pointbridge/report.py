@@ -145,17 +145,22 @@ def render_html(d: dict) -> str:
 
     chunk_rows = []
     for e in d["chunked"].get("chunk_edges") or []:
+        kind = e.get("type", "shared")
+        label = "回环" if kind == "loop" else "共享帧"
         chunk_rows.append(f"<tr><td class='num'>{e['a']} &harr; {e['b']}</td>"
-                          f"<td class='num'>{e['n']}</td><td class='num'>{e['resid']}</td>"
+                          f"<td>{label}</td><td class='num'>{e['n']}</td><td class='num'>{e['resid']}</td>"
                           f"<td class='num'>{e['rel'] * 100:.1f}%</td></tr>")
     chunk_html = ""
     if d["chunked"].get("chunks"):
+        loop_edges = sum(1 for e in (d["chunked"].get("chunk_edges") or [])
+                         if e.get("type") == "loop")
         chunk_html = f"""
 <h2>分块图</h2>
 <p class="note">窗口 {d['chunked'].get('chunks_used')}/{d['chunked'].get('chunks')} 存活，
 全局一致性迭代 {d['chunked'].get('graph_iterations')} 轮，最差边残差
-{d['chunked'].get('max_edge_resid_frac', 0) * 100:.1f}%。</p>
-<table><tr><th>边</th><th>共享帧</th><th>残差（场景单位）</th><th>占场景跨度</th></tr>
+{d['chunked'].get('max_edge_resid_frac', 0) * 100:.1f}%。其中 {loop_edges} 条是跨窗口回环边
+（用 PnP 把互不重叠的窗口钉在一起，没有共享帧也能成边）。</p>
+<table><tr><th>边</th><th>约束类型</th><th>帧数</th><th>残差（场景单位）</th><th>占场景跨度</th></tr>
 {''.join(chunk_rows)}</table>"""
 
     loop_html = ""

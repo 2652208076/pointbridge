@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import slam
+from . import loopgraph, slam
 from .util import log
 
 
@@ -163,10 +163,12 @@ def _resid_frac(placed_a: dict, placed_b: dict, cams_a: dict, cams_b: dict,
 def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
                 chunk: int = 60, overlap: int = 18, engine: str = "native",
                 merge_voxel_frac: float = 0.008, max_align_resid_frac: float = 0.08,
-                engine_fn=None, **sfm_kw) -> dict:
+                engine_fn=None, loop_global: dict | None = None, **sfm_kw) -> dict:
     """按窗口重建并合并成一个整体稀疏模型。
 
     engine_fn(frames_subset, frames_dir, K, **kw) -> dict，默认走 native SfM。
+    loop_global 是回环检测在整个序列上的结果；块内对子喂给 COLMAP 当额外匹配，
+    跨块对子由 PnP 解成图上的边（见 loopgraph.py）。
     """
     wins = chunk_windows(len(frames), chunk, overlap)
     log(f"chunked: {len(frames)} frames -> {len(wins)} windows "
@@ -174,13 +176,23 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
 
     piece = engine_fn or (lambda f, d, k, **kw: slam.reconstruct(f, d, k, **kw))
     order = {frames[i]["id"] if "id" in frames[i] else i: i for i in range(len(frames))}
+    lg = list((loop_global or {}).get("pairs") or [])
 
     chunks = []
     for wi, win in enumerate(wins):
         sub = [frames[i] for i in win]
         log(f"  window {wi}: frames {win[0]}..{win[-1]} ({len(win)} keyframes)")
+        kw = dict(sfm_kw)
+        if lg and engine_fn is not None:
+            # 块内回环对：这两帧都在本窗口内，交给 COLMAP 当额外匹配
+            names_sub = {f["file"] for f in sub}
+            lp = [(frames[p["i"]]["file"], frames[p["j"]]["file"]) for p in lg
+                  if frames[p["i"]]["file"] in names_sub and frames[p["j"]]["file"] in names_sub]
+            if lp:
+                kw["loop_pairs"] = lp
+                log(f"  window {wi}: {len(lp)} intra-window loop pairs -> colmap")
         try:
-            out = piece(sub, frames_dir, K, **sfm_kw)
+            out = piece(sub, frames_dir, K, **kw)
         except Exception as e:
             log(f"  window {wi} failed ({e}); skipped", level="warn")
             chunks.append({"win": win, "out": None, "failed": str(e)})
@@ -206,6 +218,39 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
             R, s, t = _edge_transform(common, cams_by[a], cams_by[b])
             edges.append({"a": a, "b": b, "common": common, "R": R, "s": float(s), "t": t})
     log(f"chunked graph: {len(ok)} windows, {len(edges)} edges with shared frames")
+
+    # ---------------- 跨窗口回环边：没有共享帧，靠 PnP 把散块接起来
+    # 两个窗口若有一帧以上互相看见（回环检测认出来的重访），用 PnP 把 B 的帧钉到
+    # A 的点上；两帧以上的基线差给出尺度，得到一条完整的 Sim3 边。解不出来就不加边，
+    # 绝不拿半个变换凑数。
+    loop_edges = []
+    if lg:
+        win_of = {f: k for k, ch in enumerate(ok) for f in ch["win"]}
+        cross: dict[tuple[int, int], list[dict]] = {}
+        for p in lg:
+            ka, kb = win_of.get(p["i"]), win_of.get(p["j"])
+            if ka is None or kb is None or ka == kb:
+                continue
+            a, b = (ka, kb) if ka < kb else (kb, ka)
+            if set(cams_by[a]) & set(cams_by[b]):
+                continue                       # 已有共享帧边，不必再造
+            q = p if ka < kb else {**p, "i": p["j"], "j": p["i"],
+                                   "pts_a": p["pts_b"], "pts_b": p["pts_a"]}
+            cross.setdefault((a, b), []).append(q)
+        for (a, b), pairs in sorted(cross.items()):
+            e = loopgraph.estimate_edge(ok[a]["out"], ok[b]["out"], pairs, K)
+            if not e:
+                log(f"  loop edge {a}<->{b}: PnP could not fix a scale, skipped",
+                    level="warn")
+                continue
+            e["a"], e["b"] = a, b
+            e["pairs_count"] = len(pairs)
+            loop_edges.append(e)
+            edges.append(e)
+            log(f"  loop edge {a}<->{b}: {e['pnp_frames']} bridged frames, "
+                f"scale {e['s']:.3f} (spread {e['scale_spread'] * 100:.1f}%)")
+    if loop_edges:
+        log(f"chunked graph: +{len(loop_edges)} cross-window loop edges")
 
     # ---------------- 初始放置：第 0 块定义世界系，沿生成树传播
     adj: dict[int, list[dict]] = {i: [] for i in range(len(ok))}
@@ -248,6 +293,22 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
                 if j not in placed or j not in adj[k]:
                     continue
                 pj = placed[j]
+                if e.get("type") == "loop":
+                    # 回环边没有共享帧，约束是"某个被 PnP 钉住的帧"：把它的期望
+                    # 世界位姿从对端块的放置推过来，让本块同时吃进这条约束
+                    for jf, pose in e["poses"].items():
+                        if jf not in cams_by[k]:
+                            continue
+                        c_local = np.asarray(cams_by[k][jf]["center"], float)
+                        if e["a"] == k:
+                            # k 是 A 侧：jf 属于 B 侧，注意这里不会命中
+                            continue
+                        from_a = e["s"] * (e["R"] @ c_local) + e["t"]
+                        loc[jf] = c_local
+                        wr[jf] = pj["s"] * (pj["R"] @ from_a) + pj["t"]
+                        rot_l[jf] = np.asarray(cams_by[k][jf]["R"], float)
+                        rot_w[jf] = pose["R"] @ pj["R"].T
+                    continue
                 for f in e["common"]:
                     if f not in cams_by[k]:
                         continue
@@ -268,9 +329,23 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
         a, b = e["a"], e["b"]
         if a not in placed or b not in placed:
             continue
+        if e.get("type") == "loop":
+            # 回环边：同一个被 PnP 钉住的帧，从 A 侧推过来的世界坐标 vs 从 B 侧推过来的
+            diffs = []
+            for jf in e["poses"]:
+                cB = np.asarray(cams_by[b][jf]["center"], float)
+                cA = e["s"] * (e["R"] @ cB) + e["t"]
+                wa = placed[a]["s"] * (placed[a]["R"] @ cA) + placed[a]["t"]
+                wb = placed[b]["s"] * (placed[b]["R"] @ cB) + placed[b]["t"]
+                diffs.append(wa - wb)
+            resid = float(np.sqrt(np.mean(np.sum(np.square(diffs), 1))))
+            edge_rows.append({"a": a, "b": b, "n": len(diffs), "type": "loop",
+                              "resid": round(resid, 4),
+                              "rel": round(resid / max(diag, 1e-9), 4)})
+            continue
         resid, rel = _resid_frac(placed[a], placed[b], cams_by[a], cams_by[b],
                                  e["common"], diag)
-        edge_rows.append({"a": a, "b": b, "n": len(e["common"]),
+        edge_rows.append({"a": a, "b": b, "n": len(e["common"]), "type": "shared",
                           "resid": round(resid, 4), "rel": round(float(rel), 4)})
 
     best_rel: dict[int, float] = {k: 9.9 for k in placed}
@@ -283,8 +358,10 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
             f"{best_rel[k] * 100:.1f}% > {max_align_resid_frac * 100:.0f}%: dropped",
             level="warn")
     for row in edge_rows:
-        log(f"  edge {ok[row['a']]['win'][0]}<->{ok[row['b']]['win'][0]}: "
-            f"{row['n']} shared frames, residual {row['resid']:.4f} su "
+        kind = "loop" if row.get("type") == "loop" else "shared"
+        unit = "bridged frames" if kind == "loop" else "shared frames"
+        log(f"  edge {ok[row['a']]['win'][0]}<->{ok[row['b']]['win'][0]} [{kind}]: "
+            f"{row['n']} {unit}, residual {row['resid']:.4f} su "
             f"({row['rel'] * 100:.1f}%)")
 
     use = [k for k in sorted(placed) if k not in dropped]
@@ -329,37 +406,34 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
         log(f"chunked merge: {n_before} -> {len(all_cams)} cameras after frame dedup")
     all_cams.sort(key=lambda c: c["frame"])
 
-    # ---------------- 回环：块内补的远邻对子，合并后用全局位姿复算极线残差
-    # 块间只有重叠帧这一条约束，块内"绕回来"的帧对如果没被配对上，整块的轨迹
-    # 就会带着漂移进入合并——先把每块验过的回环对收集起来，量一遍残差再说
+    # ---------------- 回环：合并后用全局位姿复算极线残差
+    # 块内回环对已经进了 COLMAP 的匹配，跨块回环对已经成了图上的边；这里统一用
+    # 合并后的位姿量一遍"这些重访到底闭没闭上"，作为交付时的验收数字。
     loop_pairs, loop_cand, loop_ver, loop_per_chunk = [], 0, 0, []
-    for k in use:
-        info = (ok[k]["out"].get("stats") or {}).get("loop")
-        if not info:
-            continue
-        loop_cand += int(info.get("candidates", 0))
-        loop_ver += int(info.get("verified", 0))
-        loop_per_chunk.append({"window": ok[k]["win"][0], "verified": int(info.get("verified", 0))})
-        for p in info.get("pairs", []):
-            loop_pairs.append({"i": ok[k]["win"][p["i"]], "j": ok[k]["win"][p["j"]],
+    if loop_global:
+        loop_cand = int(loop_global.get("candidates", 0))
+        loop_ver = int(loop_global.get("verified", 0))
+        for p in lg:
+            loop_pairs.append({"i": int(p["i"]), "j": int(p["j"]),
                                "inliers": p.get("inliers"), "sim": p.get("sim"),
                                "pts_a": p.get("pts_a"), "pts_b": p.get("pts_b")})
     loop_stats = None
-    if loop_pairs:
+    if loop_pairs and loop_ver:
         from . import loop as _loop
         css = _loop.closure_stats(all_cams, loop_pairs, K)
         loop_stats = {"candidates": loop_cand, "verified": loop_ver,
                       "scored": css["scored"], "median_px": css["median_px"],
                       "p90_px": css["p90_px"], "max_px": css["max_px"],
-                      "per_chunk": loop_per_chunk,
+                      "cross_edges": len(loop_edges),
+                      "bridged_frames": int(sum(e["pnp_frames"] for e in loop_edges)),
                       "per_pair": [{k: r[k] for k in ("i", "j", "inliers", "px") if k in r}
-                                   for r in css["per_pair"]]}
-        log(f"loop closure: {loop_ver} verified pairs, "
+                                   for r in css["per_pair"][:40]]}
+        log(f"loop closure: {loop_ver} verified pairs ({len(loop_edges)} cross-window edges), "
             f"median epipolar {css['median_px']} px / p90 {css['p90_px']} px")
     elif loop_cand:
         loop_stats = {"candidates": loop_cand, "verified": loop_ver, "scored": 0,
-                      "median_px": None, "max_px": None, "per_chunk": loop_per_chunk,
-                      "per_pair": []}
+                      "median_px": None, "p90_px": None, "max_px": None,
+                      "cross_edges": 0, "per_pair": []}
 
     st = {"engine": f"chunked-{engine}", "registered": len(all_cams),
           "frames": len(frames), "points": int(len(P)),

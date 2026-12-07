@@ -99,6 +99,40 @@ The same clip through the chunked pipeline (`--chunk 45 --chunk-overlap 15`): AT
 
 Audit without rebuilding: `pbridge loop <job>` scans the whole sequence (including revisits across windows) and reports candidates, verified pairs, median/worst epipolar residual, and how many constraints were actually used at reconstruction time. MCP tool: `pb_loop`.
 
+## Loop edges across windows: a graph edge without shared frames
+
+Chunk edges normally come from shared frames. Overlap 15 frames and neighbours connect; set the overlap to 0 (strict slicing, or a few dropped frames in the middle) and the graph falls apart: BFS grows out of window 0 only, and every other window is dropped as "no shared frames" — even when it filmed the same room.
+
+The fix is to make the loop pair itself the edge, and estimate the Sim3 that the missing overlap would have given you:
+
+1. For a cross-window pair (i in A, j in B), take the 3D points that were **already triangulated** at frame i in A and associate them to the observations of frame j in B by pixel proximity (<= 3.5 px).
+2. Run `solvePnPRansac` on those 3D-2D pairs to get frame j's pose in A's frame, keeping it only with >= 14 inliers.
+3. A single frame gives rotation and direction but **no scale** — at least 2 pinned frames are required, with scale = median baseline ratio. Fewer than that and the estimator returns `None`: better a missing edge than a fabricated one.
+
+In the pose graph the edge enters as a set of pseudo-shared frames: `from_a = s * (R @ c_local) + t` pushes that frame's world position out of the A side, `s_j * (P_j @ from_a) + t_j` pushes it out of the B side, and the difference is the edge residual. Loop and shared-frame edges are therefore measured on the same scale, and an edge over 8% of the scene extent still disqualifies a whole window.
+
+> Rotation sign trap: with `X_a = s R X_b + t` the camera attitudes satisfy `R_jA = R_jB R^T`, hence `R = R_jA^T R_jB`. Writing `R_jA R_jB^T` flips the direction — it shows up as a 34.38 deg error in the unit test (exactly 2 theta), and `tests/test_loopgraph.py` now pins it down.
+
+Measured on a 60-frame, two-lap, 49.1 m loop with `--chunk 30 --chunk-overlap 0`, so the two windows share **no frames at all**:
+
+| metric | loop off | loop on (cross-window edge) |
+|---|---|---|
+| registered frames | 30/60 | **60/60** |
+| trajectory covered | 28.25 m | **57.24 m** |
+| ATE (RMSE, sim3) | — (half a loop only) | **0.0112 m** (max 0.0233 m) |
+| cross-window edges | 0 | 1, 30 frames pinned by PnP |
+| edge scale | — | 0.992 (1.7% spread) |
+| edge residual | — | 0.0% after 8 passes |
+| loop epipolar residual | n/a | 1.12 px (p90 1.43, worst 1.98) |
+| QA verdict | **fail** (50% registered) | warn (only point density 64/m2 and ground rms 0.126 m) |
+
+The two arms differ in exactly one thing — whether the second lap can be pulled back. Without the loop edge the second lap is discarded and QA fails outright; with it the 49.09 m loop is recovered to a 1.12 cm ATE.
+
+```bash
+pbridge run loop_scene.mp4 -o job --chunk 30 --chunk-overlap 0 --cam-height 1.45
+pbridge run loop_scene.mp4 -o job_ctrl --chunk 30 --chunk-overlap 0 --cam-height 1.45 --no-loop
+```
+
 ## Calibration: only claims what it measures
 
 - **Gravity** — average of all camera up vectors.

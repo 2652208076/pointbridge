@@ -52,12 +52,23 @@ pb_loop(job, min_gap=12)      # 不重跑几何，只做回环审计
 
 返回 `verified`（验过的重访帧对）、`closure.median_px`（极线残差中位数）、`constraints_used_at_reconstruct`（重建时真正用上的条数）。残差小说明两次访问在同一坐标系里说得通；残差大说明有漂移，重跑 `pb_reconstruct(loop=True)` 会把验过的对子送进 COLMAP 一起优化。
 
+`engine.json.chunked.loop` 里另有 `cross_edges`（跨窗口回环边条数）与 `bridged_frames`（被 PnP 钉住的帧数）。这两项非零，说明有窗口是靠"没有共享帧的回环边"接进图里的——此时 `chunk_edges[].type` 为 `loop`，残差与共享帧边同口径，不用另算。
+
+### E. 分块窗口完全重叠不上（要跨窗口接）
+
+```
+pb_reconstruct(job, chunk=30, chunk_overlap=0, loop=True)
+```
+
+两个窗口拍到同一间屋子、却没有一帧共享时，只有跨窗口回环边能把它们连起来：至少 2 帧被 PnP 钉住才有尺度，单帧会被拒绝（`loopgraph.estimate_edge` 返回 `None`，不产生假边）。预期结果：`cross_edges ≥ 1`、`bridged_frames` 接近一个窗口的帧数、`registered` 从 30/60 变成 60/60。如果 `cross_edges` 还是 0，多半是回环候选没配对——降 `--loop-min-gap` 或补拍。
+
 ## 2. 参数决策表
 
 | 现象 | 先看什么 | 怎么改 |
 |---|---|---|
 | 帧数 < 15 | `stage1_ingest.json` 的 `frames` 与 `rejected` | 提高 `fps`，提高 `max_frames`，或重拍（走慢点、别转身太快） |
 | 注册率 < 60% | `median_reprojection_px`、`registered_ratio` | 换 `engine="colmap"`；纹理太少就补拍 |
+| 注册率卡在"一个窗口的比例"（如 30/60） | `engine.json.chunked.chunk_edges` 是否为空、`loop.cross_edges` | 窗口间没有共享帧：把 `loop=True` 打开让跨窗口回环边成边；仍为 0 就增大重叠帧或降低 `loop_min_gap` |
 | 中位重投影 > 2 px | 同上 | 换 COLMAP；native 引擎没有 BA，别指望压到 1 px 以下 |
 | ATE > 5% 轨迹长度 | `pbridge bench` | COLMAP + 更多帧；native 的极限就在这里 |
 | `ground_plane: unverified` | `calibration.json.gravity` | 低纹理地板采不到点是常态：改 `--scale` 直接钉尺度，或补拍地板（俯角 30–45°、慢移） |
