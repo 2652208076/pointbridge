@@ -171,6 +171,20 @@ TOOLS = [
                         "required": ["out"]},
     },
     {
+        "name": "pb_fit",
+        "description": "Register the measured facade to the template and report deviation: RANSAC the "
+                       "facade plane, solve 2D scale/rotation/translation against template features, "
+                       "then write an HTML report with residual percentiles and feature coverage. This is "
+                       "the measurement step: use it before claiming any accuracy in metres.",
+        "inputSchema": {"type": "object",
+                        "properties": {"job": {"type": "string"},
+                                       "out": {"type": "string", "description": "HTML report path"},
+                                       "title": {"type": "string"},
+                                       "template": {"type": "string"},
+                                       "step": {"type": "number"}},
+                        "required": ["job", "out"]},
+    },
+    {
         "name": "pb_loop",
         "description": "Loop-closure audit on a finished reconstruction: scans the whole sequence for "
                        "appearance-similar frames far apart in time, verifies them with ORB + fundamental "
@@ -299,6 +313,13 @@ def _query(a: dict) -> dict:
     raise ValueError(f"unknown action: {action}")
 
 
+def _fit(a: dict) -> dict:
+    from . import fit
+    return fit.build(a["job"], a["out"], template=a.get("template", "notre-dame"),
+                     title=a.get("title") or "立面配准与偏差报告",
+                     step=float(a.get("step", 0.5)))
+
+
 def _fullpage(a: dict) -> dict:
     from . import procgen
     return procgen.build(a["out"], job=a.get("job"), template=a.get("template", "notre-dame"),
@@ -359,6 +380,7 @@ DISPATCH = {
     "pb_qa": lambda a: pipeline.qa_report(a["job"], gates=a.get("gates")),
     "pb_report": lambda a: pipeline.generate_report(a["job"], title=a.get("title")),
     "pb_fullpage": _fullpage,
+    "pb_fit": _fit,
     "pb_loop": lambda a: pipeline.loop_audit(a["job"], min_gap=a.get("min_gap", 12),
                                              min_sim=a.get("min_sim", 0.45),
                                              top_n=a.get("top_n", 10)),

@@ -66,6 +66,7 @@ job/
 | `pbridge qa <job> --strict` | 只跑质量门禁，不合规退出码 2 |
 | `pbridge report <job>` | 生成单页验收报告 `report/report.html` |
 | `pbridge fullpage --job <job> --out page.html` | 生成全建筑点云讲解页（模板几何 + 实测层叠加） |
+| `pbridge fit <job> --out report.html` | 立面配准与偏差报告：尺度、旋转、残差、特征覆盖率 |
 | `pbridge loop <job>` | 回环审计：扫全序列找重访帧对，量极线残差（不重跑几何） |
 | `pbridge status <job>` | 阶段状态、耗时、是否 stale |
 | `pbridge query <job> --action summary\|objects\|height\|clearance\|path` | 查询世界模型 |
@@ -138,6 +139,23 @@ pbridge fullpage --job job/ --out page.html --scale 0.02 --offset 0 -12 3
 `--offset` 用来手工把实测层推回墙面。**注意**：实测层要用 `calib/cloud.npz`（Y-up）；
 如果 job 只做到 `import-bundler`，先跑一次 `pbridge calibrate`，否则 SfM 原始姿态
 可能是躺着的。
+
+## 工程级：先量，再讲
+
+只走西立面的照片集重建出来是**浮雕**，不是实体：深度方向几厘米到几米，立面内几十米。
+所以 `fit` 不假装做全楼比对，而是把可测的那一面量清楚：
+
+```bash
+pbridge fit job/ --out report.html --title "某某教堂 · 立面配准与偏差报告"
+```
+
+它做四件事：RANSAC 找立面主平面 → 用相机姿态定"上"方向 → 以模板边缘特征做 2D
+相似变换（尺度 + 旋转 + 平移）→ 输出残差分位、特征覆盖率、解出的尺度与旋转，页面上
+按 ≤5 / ≤20 / >20 cm 三色画出特征偏差。
+
+判定用三条硬门槛：`p50 ≤ 12 cm`、`p95 ≤ 60 cm`、0.5 m 内特征覆盖率 ≥70% 才给 PASS；
+只满足宽门槛给 WARN；否则 FAIL。报告页明确写"只对西立面成立，塔楼/中殿/后殿仍是模板"，
+这句话是交付的一部分，不能删。
 
 ## 两个重建引擎
 

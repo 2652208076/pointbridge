@@ -257,6 +257,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="dx dy dz after alignment")
     sp.add_argument("--max-points", type=int, default=0, help="thin the measured cloud (0 = keep all)")
 
+    # fit
+    sp = _sub("fit", help="register the measured facade to the template and report deviation")
+    add_job_args(sp)
+    sp.add_argument("--out", required=True, help="HTML report output path")
+    sp.add_argument("--template", default="notre-dame")
+    sp.add_argument("--title", default="立面配准与偏差报告")
+    sp.add_argument("--step", type=float, default=0.5, help="template feature spacing (m)")
+
     # loop
     sp = _sub("loop", help="loop-closure audit on an existing reconstruction")
     add_job_args(sp)
@@ -473,6 +481,16 @@ def main(argv: list[str] | None = None) -> int:
                               offset=tuple(args.offset), max_points=args.max_points)
             _out(r, js, f"page  {r['out']}\n{r['points']} measured points, "
                         f"{r['bytes'] / 1e6:.2f} MB, template {r['template']}")
+            return 0
+
+        if args.cmd == "fit":
+            from . import fit
+            r = fit.build(args.job, args.out, template=args.template,
+                          title=args.title, step=args.step)
+            m = r["metrics"]
+            _out(r, js, f"fit  {r['verdict'].upper()}  1 unit = {m['scale_m_per_unit']} m  "
+                        f"rot {m['rotation_deg']} deg  p50 {m['p50_m']} m  "
+                        f"coverage@0.5m {m['coverage'][0.5] * 100:.0f}%\nreport {r['report']}")
             return 0
 
         if args.cmd == "loop":
