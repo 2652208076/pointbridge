@@ -267,7 +267,7 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                            "chunked": {k: st[k] for k in
                                                        ("chunks", "chunks_used", "chunk_edges",
                                                         "graph_iterations", "max_edge_resid_frac",
-                                                        "points_merged_raw", "loop", "loop_cycle",
+                                                        "points_merged_raw", "loop", "loop_cycle", "fusion",
                                                         "global_ba")
                                                        if k in st} or None})
     _finish(job, "reconstruct", t, {"points": int(len(P)), "cameras": st["registered"],
@@ -441,6 +441,7 @@ DEFAULT_GATES = {
     "max_chunk_edge_resid_frac": 0.08,
     "max_loop_closure_px": 6.0,
     "max_loop_cycle_pct": 3.0,
+    "max_chunk_merge_reproj_px": 1.5,
 }
 
 
@@ -517,6 +518,16 @@ def qa_report(job: str | Path, *, stats: dict | None = None, gates: dict | None 
         add("chunk_edge_resid", f"{worst * 100:.1f}%", worst <= G["max_chunk_edge_resid_frac"],
             f"worst overlap residual across the chunk graph (gate <= "
             f"{G['max_chunk_edge_resid_frac'] * 100:.0f}% of scene extent)")
+        # 合并质量：分块合并后拿"全部观测的重投影中位"量一遍。块内 COLMAP 的
+        # BA 只管自己那一小段，合并时同一物理点的两份副本会被压成一个代表点，
+        # 另一份窗口的观测于是凭空多出几像素——这个数就是"合并这一层"的成绩单
+        fu = ch.get("fusion") or {}
+        if fu.get("obs_median_after_px") is not None:
+            add("chunk_merge_reproj", f"{fu['obs_median_after_px']} px",
+                float(fu["obs_median_after_px"]) <= G["max_chunk_merge_reproj_px"],
+                f"all-observation median after the merge refit ({fu.get('obs_median_before_px')} px "
+                f"before, {fu.get('moved')}/{fu.get('points')} points moved; gate <= "
+                f"{G['max_chunk_merge_reproj_px']} px)")
         # 回环验收：没有回环的直线视频不判失败，但一旦认到回环就必须闭得上。
         # 门禁看中位数（个别对子是弱匹配，不该把整份交付判死），最差值留在报告里
         lp = ch.get("loop") or {}

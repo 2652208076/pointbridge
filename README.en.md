@@ -193,6 +193,21 @@ The reason is plain: per-observation localisation noise is already around 2.6 px
 
 `--no-global-ba` turns it off; the report always states the before/after median, the gain and whether it was adopted.
 
+## Point fusion after the merge: making the two copies agree
+
+There is one step before the pose refinement that is easy to skip. In overlap and revisit regions the same physical point is reconstructed twice, a few centimetres apart. Voxel dedup collapses both copies into one "representative" point, which of course only fits its own observations — so the other window's observations are forced onto a point that is not where they saw it, adding 1-4 px of reprojection out of nowhere. That is a *point* error, not a pose error, so moving the cameras can only split the difference.
+
+So the merge is followed by a **re-triangulation**: using the merged poses, every point is re-solved from all of its observations at once (weighted DLT, two Huber rounds). No points are added or removed, and a point is only replaced when its median improves by at least 10%.
+
+| job | merge median (before -> after) | gain | points moved | time |
+|---|---|---|---|---|
+| five windows of 12 (60 frames, two laps) | **1.899 -> 0.904 px** | -52% | 6,160 / 13,969 | 1.47 s |
+| four windows of 45 (120 frames) | **2.603 -> 0.999 px** | -62% | 9,312 / 20,979 | 2.38 s |
+
+QA gate 16, `chunk_merge_reproj` (<= 1.5 px), measures exactly this layer. None of the previous 15 gates could see "the merge bent the points" — the per-chunk COLMAP figure of 0.23 px made everything look fine.
+
+Fusion touches points only: the trajectory ATE is unchanged (7.32 cm with scale) and so is the floor-anchor uncertainty.
+
 ## Calibration: only claims what it measures
 
 - **Gravity** — average of all camera up vectors.

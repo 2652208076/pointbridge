@@ -87,6 +87,8 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 | `gain_pct` | 相对降幅。**低于 1% 一律不采纳** |
 | `ms` / `iterations` | 开销（60 帧约 0.5 s，120 帧约 1.1 s） |
 
+精修之前还有一步 `fusion`（`engine.json.chunked.fusion`）：合并去重把同一物理点的两份副本压成一个代表点，另一份窗口的观测于是多出 1~4 px 误差——重三角化把点拉回去，实测中位 1.899 → 0.904 px（五窗口）、2.603 → 0.999 px（120 帧）。**它只改点，不改相机与尺度**，所以轨迹与米制尺寸的变化要另找原因。
+
 怎么跟用户说："这一轮精修把中位从 1.899 降到 1.879 px（降 1.05%），采纳后 ATE 从 7.32 cm 到 7.18 cm"；如果 `adopted: false`，就说"门禁判定没有实质改善，保留了合并结果"——**不要**把 0.2% 说成优化成功。逐观测的定位噪声本身就在 2~3 px，这一层是这条流水线的天花板。
 
 另有一条容易误报的事：位姿好不等于米制尺寸对。相机高度锚定依赖地面平面，稀疏点云在地面附近没有主平面时，平面位置有 ±0.2 m 的不确定度，尺度相应有 ±14% 的误差（60 帧两圈实测：锚定后轨迹比真值长 17%）。要报米制尺寸，先看 `calibration.json.scale.anchored`、`camera_height_spread`，并优先用已知长度（`--ref-distance`）锚定。
@@ -98,6 +100,7 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 | 帧数 < 15 | `stage1_ingest.json` 的 `frames` 与 `rejected` | 提高 `fps`，提高 `max_frames`，或重拍（走慢点、别转身太快） |
 | 注册率 < 60% | `median_reprojection_px`、`registered_ratio` | 换 `engine="colmap"`；纹理太少就补拍 |
 | 注册率卡在"一个窗口的比例"（如 30/60） | `engine.json.chunked.chunk_edges` 是否为空、`loop.cross_edges` | 窗口间没有共享帧：把 `loop=True` 打开让跨窗口回环边成边；仍为 0 就增大重叠帧或降低 `loop_min_gap` |
+| `chunk_merge_reproj` 超 1.5 px | `engine.json.chunked.fusion` 的 `obs_median_after_px`、`moved` | 合并这一层没修好：看 `moved` 是否接近 0（说明点早就对齐）还是明显偏高且没降下来（说明块间对齐有问题，回去查 `chunk_edge_resid`） |
 | 中位重投影 > 2 px | 同上 | 换 COLMAP；native 引擎没有 BA，别指望压到 1 px 以下 |
 | ATE > 5% 轨迹长度 | `pbridge bench` | COLMAP + 更多帧；native 的极限就在这里 |
 | `ground_plane: unverified` | `calibration.json.gravity` | 低纹理地板采不到点是常态：改 `--scale` 直接钉尺度，或补拍地板（俯角 30–45°、慢移） |

@@ -452,9 +452,14 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
     # 把已经锚定的米制尺度搞坏）。误差不变小就丢弃，保留原结果。
     if __import__("os").environ.get("PB_DUMP_BA"):          # 调试用：现场存一份合并后的观测
         np.savez("ba_dump.npz", P=P, OP=OP, OF=OF, XY=XY, K=K)
-    gba_stats = None
+    fusion_stats, gba_stats = None, None
     if has_xy and global_ba:
-        from . import gba
+        # 一、先把点放回"所有看过它的相机都满意"的位置：合并去重把同一物理点的
+        # 两份副本压成一个代表点，另一份窗口的观测就被强行挪了几厘米，这是合并后
+        # 中位重投影从 0.3 px 涨到 1.9 px 的真凶——拧相机只能把误差平分，救不回来。
+        from . import fusion, gba
+        P, fusion_stats = fusion.refit_points(P, OP, OF, XY, all_cams, K)
+        # 二、点定了，再让相机对着这批点对齐一次。
         all_cams, gba_stats = gba.pose_only_ba(all_cams, P, OP, OF, XY, K)
         all_cams.sort(key=lambda c: c["frame"])
 
@@ -498,6 +503,8 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
           "chunk_edges": edge_rows, "graph_iterations": int(iters),
           "max_edge_resid_frac": round(float(max((r["rel"] for r in edge_rows), default=0.0)), 4),
           "align_residuals": [round(float(r["rel"]), 4) for r in edge_rows]}
+    if fusion_stats:
+        st["fusion"] = fusion_stats
     if gba_stats:
         st["global_ba"] = gba_stats
     if cyc["cycles"] or cycle_pruned:
