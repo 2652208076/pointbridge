@@ -186,8 +186,8 @@ The important part is the **adoption threshold**: the pose set is replaced only 
 
 | job | observations | median before -> after | gain | adopted | ATE (scale fitted) |
 |---|---|---|---|---|---|
-| five windows of 12 (60 frames, two laps) | 98,924 | 1.899 -> 1.879 px | **1.05%** | yes (511 ms / 3 iters) | 7.32 -> **7.18 cm** |
-| four windows of 45 (120 frames) | 314,583 | 2.603 -> 2.597 px | 0.22% | **no** | stays 1.17 cm (forcing it gives 1.23 cm) |
+| five windows of 12 (60 frames, two laps) | 101,261 | 0.892 -> 0.879 px | **1.48%** | yes (510 ms / 2 iters) | **4.20 cm** |
+| four windows of 45 (120 frames) | 314,583 | 1.064 -> 1.063 px | 0.02% | **no** | stays 1.17 cm (forcing it gives 1.23 cm) |
 
 The reason is plain: per-observation localisation noise is already around 2.6 px, while the per-frame systematic offset is only 0.1-0.4 px. The poses sit right on that noise floor, so further tweaking trades noise for noise. This release prefers to report "not much left to fix" over turning a fraction of a percent into a headline.
 
@@ -197,16 +197,22 @@ The reason is plain: per-observation localisation noise is already around 2.6 px
 
 There is one step before the pose refinement that is easy to skip. In overlap and revisit regions the same physical point is reconstructed twice, a few centimetres apart. Voxel dedup collapses both copies into one "representative" point, which of course only fits its own observations — so the other window's observations are forced onto a point that is not where they saw it, adding 1-4 px of reprojection out of nowhere. That is a *point* error, not a pose error, so moving the cameras can only split the difference.
 
-So the merge is followed by a **re-triangulation**: using the merged poses, every point is re-solved from all of its observations at once (weighted DLT, two Huber rounds). No points are added or removed, and a point is only replaced when its median improves by at least 10%.
+So the merge is followed by a **re-solve**: using the merged poses, every point is re-solved from all of its observations at once. No points are added or removed, and a point is only replaced when its median improves by at least 10%.
 
 | job | merge median (before -> after) | gain | points moved | time |
 |---|---|---|---|---|
-| five windows of 12 (60 frames, two laps) | **1.899 -> 0.904 px** | -52% | 6,160 / 13,969 | 1.47 s |
-| four windows of 45 (120 frames) | **2.603 -> 0.999 px** | -62% | 9,312 / 20,979 | 2.38 s |
+| five windows of 12 (60 frames, two laps) | **1.614 -> 0.892 px** | -44.7% | 5,555 / 14,127 | 7.4 s |
+| four windows of 45 (120 frames) | **2.603 -> 1.064 px** | -59.1% | 8,431 / 20,979 | 11.9 s |
+
+**Why not DLT.** The first version used weighted DLT and took the five-window job from 1.9 px to 0.9 px, which looked perfect; the 120-frame job exposed it. Neighbouring windows have almost no baseline, so DLT has almost no constraint along the viewing ray and points slide away — 5.3 scene units in the worst case. Those slid points went with the thin floor slab into the neighbour filter, the floor failed its 5% inlier gate and metric calibration silently degraded to "uncalibrated". In other words: **the fusion itself broke the calibration.**
+
+It is now a 3-variable Gauss-Newton started from the old position, with a backtracking line search (a step must actually reduce the cost), weak damping (the degenerate direction stays put), and a displacement cap (0.4% of the cloud diagonal, at least 0.05 su). Anything beyond the cap is left exactly where it was: under a narrow baseline such a jump is almost certainly a slide along the ray. The "kept in place" counts above are what that cap stopped (2,954 points and 6,063 points respectively).
+
+That is why the ATE moved too: five windows went **7.18 -> 4.20 cm** (v0.10.0 was 7.18 cm; the DLT version of v0.11.0 regressed to 7.32 cm). With the points aligned there is room for the poses, and the 1.48% gain finally cleared the threshold.
+
+The floor gate also changed from "5% inliers" to "2% and at least 200 points": in a single-pass sparse cloud the floor is only 2-3% of the points, and the 5% line had been tuned on revisit-heavy footage. With that, the 120-frame job anchors again (2,538.6 su of camera height = 1.45 m, scale 0.5712) and moves from FAIL back to WARN.
 
 QA gate 16, `chunk_merge_reproj` (<= 1.5 px), measures exactly this layer. None of the previous 15 gates could see "the merge bent the points" — the per-chunk COLMAP figure of 0.23 px made everything look fine.
-
-Fusion touches points only: the trajectory ATE is unchanged (7.32 cm with scale) and so is the floor-anchor uncertainty.
 
 ## Calibration: only claims what it measures
 

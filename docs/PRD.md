@@ -30,7 +30,7 @@
 | 阶段 | 模块 | 输出 | 失败时怎么办 |
 |---|---|---|---|
 | ingest | `videoio.py` | 关键帧、清晰度/位移打分、内参、丢弃原因 | 帧太少→降低 fps 或放宽运动阈值 |
-| reconstruct | `slam.py` / `engine_colmap.py` / `chunked.py` / `loop.py` / `loopgraph.py` / `fusion.py` / `gba.py` / `dense.py` / `clean.py` | 相机位姿、稀疏点云、重投影误差、轨迹、回环约束与闭合残差、跨窗口 Sim3 边、合并后点融合（重三角化）+ 全局位姿精修（点不动、只动相机，1% 增益门槛） | COLMAP 失败自动降级到 native；无回环时门禁记 n/a；单帧 PnP 拒绝成边 |
+| reconstruct | `slam.py` / `engine_colmap.py` / `chunked.py` / `loop.py` / `loopgraph.py` / `fusion.py` / `gba.py` / `dense.py` / `clean.py` | 相机位姿、稀疏点云、重投影误差、轨迹、回环约束与闭合残差、跨窗口 Sim3 边、合并后点融合（有界高斯-牛顿重解 + 位移上限）+ 全局位姿精修（点不动、只动相机，1% 增益门槛） | COLMAP 失败自动降级到 native；无回环时门禁记 n/a；单帧 PnP 拒绝成边 |
 | calibrate | `calibrate.py` | 重力、地面、原点、尺度、世界变换 | 地面不可验证→单位退回 scene-unit 并告警 |
 | world_model | `world.py` | 占据栅格、地面轮廓、对象簇、轨迹 | 对象过碎→调 `--cluster-eps` |
 | export | `export.py` / `viewer.py` | PLY/OBJ/GLB/GeoJSON/CSV、HTML、QA | 网格失败→仍保留点云交付 |

@@ -52,8 +52,22 @@ def test_pulls_split_copies_back_together():
     P2, st = fusion.refit_points(shifted, OP, OF, XY, cams, K)
     after = st["obs_median_after_px"]
     assert after < before / 5.0, (before, after)
-    assert np.nanmax(np.abs(P2 - P)) < 0.01
+    # 极少数点（纯平移 + 窄基线）会落在位移上限之外，按设计原样保留
+    per_point = np.abs(P2 - P).max(1)
+    assert np.mean(per_point < 0.01) >= 0.9, per_point.max()
     assert st["moved"] >= int(0.9 * len(P))
+    assert st["rejected_over_move"] <= int(0.1 * len(P))
+
+
+def test_displacement_is_capped():
+    """窄基线会让点沿视线滑出去：超过上限的候选必须原样保留。"""
+    cams, P, OP, OF, XY, K = _scene()
+    shifted = P + np.array([0.5, 0.0, 0.0])       # 远超上限的错位
+    P2, st = fusion.refit_points(shifted, OP, OF, XY, cams, K,
+                                 max_move_frac=0.0, max_move_abs=0.02)
+    moves = np.linalg.norm(P2 - shifted, axis=1)
+    assert moves.max() <= 0.02 + 1e-9, moves.max()
+    assert st["rejected_over_move"] > 0, st
 
 
 def test_single_view_points_are_left_alone():

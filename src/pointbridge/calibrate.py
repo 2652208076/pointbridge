@@ -114,7 +114,7 @@ def calibrate(points: np.ndarray, cameras: list[dict], *, cam_height: float | No
     n_ground, d_ground, mask_ground = find_ground(
         P1, np.array([0.0, 0.0, 1.0]), diag, centers1)
     plane_ok = (n_ground is not None and
-                int(mask_ground.sum()) >= max(30, int(0.05 * len(P1))) and
+                int(mask_ground.sum()) >= max(200, int(0.02 * len(P1))) and
                 float(np.mean(centers1 @ n_ground - d_ground > 0.02 * diag)) >= 0.8)
 
     if plane_ok:
