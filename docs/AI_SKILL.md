@@ -166,6 +166,18 @@ pbridge fit job/ --out report.html --title "立面配准与偏差报告"
 - WARN 不要说成"合格"：把没覆盖的塔顶、门拱原样指出。
 - FAIL 时不要拿模板几何补数，直接说明这组照片不够做测量。
 
+### I-4. 要"整栋工程化"：先 mosaic，再 lod
+
+```bash
+pbridge mosaic --face west=job_w --face north=job_n --out mosaic/
+pbridge lod mosaic/mosaic.npz --out lod.html
+```
+
+- `mosaic` 只拼真正拍到的面；没拍的面在报告里是"无实测数据"，不要用 fullpage 的模板补。
+- 报告网格颜色 = 实测密度，不是误差；误差看表格的 p50 和边缘小点颜色。
+- `lod` 是渐进页：L0 2% 先出，后面追加增量；HUD 的"已载入"是累计值。
+- 给用户报覆盖率时必须带分母：`covered 1/4`，不要说"整栋已重建"。
+
 ### H. 机器不够：先降档，再谈精度
 
 用户说"电脑卡 / 风扇狂转 / 内存不够 / 别占满"时，不要只会建议换机器——先调资源预算，再决定要不要补点：

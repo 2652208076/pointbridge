@@ -1,0 +1,68 @@
+"""Tests for multi-face mosaic and LOD viewer."""
+from __future__ import annotations
+
+import base64
+import json
+import re
+
+import numpy as np
+
+from pointbridge import faces, lod, mosaic
+
+
+def _make_job(root, face, n_noise=0.02):
+    root.mkdir(parents=True, exist_ok=True)
+    feats = faces.features(face, step=1.0)
+    pl = faces.PLACEMENT[face]
+    o = np.array(pl["origin"], float)
+    u = np.array(pl["u"], float)
+    v = np.array(pl["v"], float)
+    w = np.array(pl["w"], float)
+    rng = np.random.default_rng(3)
+    pts = (o + feats[:, 0:1] * u + feats[:, 1:2] * v
+           + rng.normal(0, n_noise, (len(feats), 1)) * w)
+    cols = np.full((len(feats), 3), 180, np.uint8)
+    (root / "calib").mkdir(exist_ok=True)
+    np.savez(root / "calib" / "cloud.npz", points=pts.astype(np.float32), colors=cols)
+    R = np.eye(3).tolist()
+    cams = {"cameras": [{"frame": 0, "R": R, "t": [0, 0, 0],
+                         "center": [0, 0, 5.0], "K": np.eye(3).tolist(),
+                         "file": "f0000.jpg", "time": 0.0}]}
+    (root / "calib" / "cameras.json").write_text(json.dumps(cams), encoding="utf-8")
+    return str(root)
+
+
+def test_faces_have_features_and_placements():
+    for f in faces.FACES:
+        pts = faces.features(f, step=1.5)
+        assert len(pts) > 80, f
+        assert pts[:, 1].min() < 1 and pts[:, 1].max() > 25
+    assert set(faces.PLACEMENT) == set(faces.FACES)
+
+
+def test_mosaic_merges_two_faces(tmp_path):
+    wjob = _make_job(tmp_path / "west_job", "west")
+    njob = _make_job(tmp_path / "north_job", "north")
+    r = mosaic.build([f"west={wjob}", f"north={njob}"], tmp_path / "mosaic")
+    assert r["points"] > 100
+    assert set(r["covered"]) == {"west", "north"}
+    assert (tmp_path / "mosaic" / "mosaic.ply").stat().st_size > 1000
+    text = (tmp_path / "mosaic" / "mosaic_report.html").read_text(encoding="utf-8")
+    assert "无实测数据" in text and "<svg" in text
+
+
+def test_lod_levels_monotonic_and_html(tmp_path):
+    rng = np.random.default_rng(5)
+    pts = rng.normal(0, 10, (6000, 3))
+    cols = rng.integers(40, 240, (6000, 3), dtype=np.uint8)
+    np.savez(tmp_path / "cloud.npz", points=pts.astype(np.float32), colors=cols)
+    r = lod.build(tmp_path / "cloud.npz", tmp_path / "lod.html", title="测试 LOD")
+    assert r["levels"] == sorted(r["levels"])
+    assert r["levels"][-1] == 6000
+    html = (tmp_path / "lod.html").read_text(encoding="utf-8")
+    assert "测试 LOD" in html and "webgl" in html
+    m = re.search(r"const LEVELS = (\[.*?\]), CENTER", html, re.S)
+    levels = json.loads(m.group(1))
+    assert len(levels) >= 3
+    raw = sum(len(base64.b64decode(lv["pos"])) for lv in levels)
+    assert raw == 6000 * 12  # deltas together equal the cloud, no duplication

@@ -185,6 +185,29 @@ TOOLS = [
                         "required": ["job", "out"]},
     },
     {
+        "name": "pb_mosaic",
+        "description": "Fit several facades (west/north/south/east) and merge them into one building "
+                       "cloud, with a per-face deviation field report. Uncovered faces stay 'no data' - "
+                       "the mosaic never fills holes with template geometry.",
+        "inputSchema": {"type": "object",
+                        "properties": {"faces": {"type": "array", "items": {"type": "string"},
+                                                 "description": "face=job entries, e.g. west=/path/job"},
+                                       "out": {"type": "string", "description": "output directory"},
+                                       "title": {"type": "string"},
+                                       "step": {"type": "number"}},
+                        "required": ["faces", "out"]},
+    },
+    {
+        "name": "pb_lod",
+        "description": "Progressive LOD viewer: one HTML file, coarse level drawn first, finer levels "
+                       "streamed in chunks. Use for clouds that are too heavy to open as one buffer.",
+        "inputSchema": {"type": "object",
+                        "properties": {"input": {"type": "string", "description": "mosaic.npz or PLY"},
+                                       "out": {"type": "string", "description": "HTML output path"},
+                                       "title": {"type": "string"}},
+                        "required": ["input", "out"]},
+    },
+    {
         "name": "pb_loop",
         "description": "Loop-closure audit on a finished reconstruction: scans the whole sequence for "
                        "appearance-similar frames far apart in time, verifies them with ORB + fundamental "
@@ -313,6 +336,17 @@ def _query(a: dict) -> dict:
     raise ValueError(f"unknown action: {action}")
 
 
+def _mosaic(a: dict) -> dict:
+    from . import mosaic
+    return mosaic.build(a["faces"], a["out"], title=a.get("title") or "多立面拼合与偏差场",
+                        step=float(a.get("step", 0.5)))
+
+
+def _lod(a: dict) -> dict:
+    from . import lod
+    return lod.build(a["input"], a["out"], title=a.get("title") or "点云 LOD 浏览器")
+
+
 def _fit(a: dict) -> dict:
     from . import fit
     return fit.build(a["job"], a["out"], template=a.get("template", "notre-dame"),
@@ -381,6 +415,8 @@ DISPATCH = {
     "pb_report": lambda a: pipeline.generate_report(a["job"], title=a.get("title")),
     "pb_fullpage": _fullpage,
     "pb_fit": _fit,
+    "pb_mosaic": _mosaic,
+    "pb_lod": _lod,
     "pb_loop": lambda a: pipeline.loop_audit(a["job"], min_gap=a.get("min_gap", 12),
                                              min_sim=a.get("min_sim", 0.45),
                                              top_n=a.get("top_n", 10)),

@@ -67,6 +67,8 @@ job/
 | `pbridge report <job>` | 生成单页验收报告 `report/report.html` |
 | `pbridge fullpage --job <job> --out page.html` | 生成全建筑点云讲解页（模板几何 + 实测层叠加） |
 | `pbridge fit <job> --out report.html` | 立面配准与偏差报告：尺度、旋转、残差、特征覆盖率 |
+| `pbridge mosaic --face west=job --out dir/` | 多立面拼合：各面独立配准、合并点云、覆盖场报告 |
+| `pbridge lod mosaic.npz --out page.html` | 渐进式 LOD 单文件页：2% 先出，分层追加 |
 | `pbridge loop <job>` | 回环审计：扫全序列找重访帧对，量极线残差（不重跑几何） |
 | `pbridge status <job>` | 阶段状态、耗时、是否 stale |
 | `pbridge query <job> --action summary\|objects\|height\|clearance\|path` | 查询世界模型 |
@@ -156,6 +158,22 @@ pbridge fit job/ --out report.html --title "某某教堂 · 立面配准与偏�
 判定用三条硬门槛：`p50 ≤ 12 cm`、`p95 ≤ 60 cm`、0.5 m 内特征覆盖率 ≥70% 才给 PASS；
 只满足宽门槛给 WARN；否则 FAIL。报告页明确写"只对西立面成立，塔楼/中殿/后殿仍是模板"，
 这句话是交付的一部分，不能删。
+
+## 多立面拼合与渐进式 LOD
+
+拍到几面就拼几面，没拍到的面保持"无实测数据"：
+
+```bash
+pbridge mosaic --face west=job_w --face north=job_n --face east=job_e --out mosaic/
+pbridge lod mosaic/mosaic.npz --out mosaic/lod.html --title "某某教堂"
+```
+
+- `mosaic` 对每个面单独做 RANSAC 平面 + 相机定上 + 特征配准，再把点云放进建筑坐标
+  （西 x=-62、东 x=+61.5、南北 z=±20），输出 `mosaic.npz` / `mosaic.ply` 和覆盖场报告。
+- 覆盖场网格颜色是**实测密度**，不是误差；边缘小点才是特征偏差（≤10 / ≤30 / >30 cm）。
+  没拍的面直接标"无实测数据"，不用模板补。
+- `lod` 生成单文件渐进页：L0 只发 2%，之后按 2%→6%→15%→40%→100% 追加增量块，
+  总数据量恰好等于原始点云；内联 Three.js，无 CDN。700k 点约 15 MB。
 
 ## 两个重建引擎
 

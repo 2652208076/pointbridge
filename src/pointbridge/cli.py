@@ -265,6 +265,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--title", default="立面配准与偏差报告")
     sp.add_argument("--step", type=float, default=0.5, help="template feature spacing (m)")
 
+    # mosaic
+    sp = _sub("mosaic", help="fit several facades and merge them into one building cloud")
+    sp.add_argument("--face", action="append", required=True,
+                    help="face=job, repeatable; faces: west|north|south|east")
+    sp.add_argument("--out", required=True, help="output directory")
+    sp.add_argument("--title", default="多立面拼合与偏差场")
+    sp.add_argument("--step", type=float, default=0.5)
+
+    # lod
+    sp = _sub("lod", help="progressive LOD viewer (one HTML, coarse first)")
+    sp.add_argument("input", help="mosaic.npz or PLY")
+    sp.add_argument("--out", required=True, help="HTML output path")
+    sp.add_argument("--title", default="点云 LOD 浏览器")
+
     # loop
     sp = _sub("loop", help="loop-closure audit on an existing reconstruction")
     add_job_args(sp)
@@ -491,6 +505,21 @@ def main(argv: list[str] | None = None) -> int:
             _out(r, js, f"fit  {r['verdict'].upper()}  1 unit = {m['scale_m_per_unit']} m  "
                         f"rot {m['rotation_deg']} deg  p50 {m['p50_m']} m  "
                         f"coverage@0.5m {m['coverage'][0.5] * 100:.0f}%\nreport {r['report']}")
+            return 0
+
+        if args.cmd == "mosaic":
+            from . import mosaic
+            r = mosaic.build(args.face, args.out, title=args.title, step=args.step)
+            _out(r, js, f"mosaic  {r['points']} points  covered {len(r['covered'])}/4 "
+                        f"({', '.join(r['covered']) or 'none'})\n"
+                        f"ply {r['files']['ply']}\nreport {r['files']['report']}")
+            return 0
+
+        if args.cmd == "lod":
+            from . import lod
+            r = lod.build(args.input, args.out, title=args.title)
+            _out(r, js, f"lod  {r['points']} points  levels {r['levels']}  "
+                        f"{r['bytes'] / 1e6:.1f} MB\npage {r['out']}")
             return 0
 
         if args.cmd == "loop":

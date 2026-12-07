@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pointbridge"
-version = "0.17.0"
+version = "0.18.0"
 description = "Turn a video into a calibrated point-cloud world that software and LLMs can query."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -39,4 +39,4 @@ Issues = "https://github.com/2652208076/pointbridge/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pointbridge = ["templates/*.html"]
+pointbridge = ["templates/*.html", "templates/*.js"]
