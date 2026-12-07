@@ -12,7 +12,8 @@ def test_profiles_are_ordered_low_to_fast():
     assert low["max_frames"] <= bal["max_frames"]
     assert low["threads"] < bal["threads"]
     assert budget.PROFILES["fast"]["threads"] == 0          # 0 = 不设上限
-    assert low["dense"] is False and bal["dense"] is True
+    # 低配档也要补点：不补点的密度 57 /m² 只够预览，不能当默认交付
+    assert low["dense"] is True and bal["dense"] is True
 
 
 def test_apply_early_sets_thread_ceiling_before_imports(monkeypatch):
@@ -47,12 +48,17 @@ def test_activate_fills_defaults_and_respects_explicit_densify(monkeypatch):
     a = Args()
     b = budget.activate(a)
     assert (a.fps, a.max_frames, a.proc_max_dim) == (1.0, 40, 640)
-    assert a.workers == 1 and a.no_densify is True
-    assert a.densify is False
+    assert a.workers == 1 and a.no_densify is False
+    assert a.densify is False                 # 没显式传，但档位本来就开着补点
     assert b["dilate"] == 2.0
 
+    a3 = Args()
+    a3.no_densify = True        # 想要纯预览可以显式关掉补点
+    budget.activate(a3)
+    assert a3.no_densify is True
+
     a2 = Args()
-    a2.densify = True           # 显式补点不该被低配档掐掉
+    a2.densify = True
     budget.activate(a2)
     assert a2.no_densify is False
 

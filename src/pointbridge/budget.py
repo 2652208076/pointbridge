@@ -24,9 +24,9 @@ import time
 # fast: 原行为，不设上限
 PROFILES: dict[str, dict] = {
     "low": {"threads": 2, "workers": 1, "fps": 1.0, "max_frames": 40,
-            "proc_max_dim": 640, "nfeatures": 4000, "dense": False,
+            "proc_max_dim": 640, "nfeatures": 4000, "dense": True,
             "max_points": 60_000, "dilate": 2.0,
-            "note": "640 px / 不补点 / 2 线程 / 阶段间喘 2 s"},
+            "note": "640 px / 补点 / 2 线程 / 阶段间喘 2 s"},
     "balanced": {"threads": 4, "workers": 2, "fps": 2.0, "max_frames": 100,
                  "proc_max_dim": 960, "nfeatures": 8000, "dense": True,
                  "max_points": 120_000, "dilate": 0.5,

@@ -97,7 +97,7 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 
 | 现象 | 先看什么 | 怎么改 |
 |---|---|---|
-| 机器卡 / 内存不足 / 风扇狂转 | `pb_budget()` 的 `in_force` | 先 `pb_budget(profile="low")` 再跑；要交付点云加 `densify=true`；批量留在 `workers=1` |
+| 机器卡 / 内存不足 / 风扇狂转 | `pb_budget()` 的 `in_force` | 先 `pb_budget(profile="low")` 再跑（默认已补点，309 /m²）；批量留在 `workers=1` |
 | 作业跑到一半中断 | `manifest.json` 各 stage 的 `ok` | 原命令重跑即可续跑（已完成阶段秒级跳过）；批量用 `pbridge batch` 才带作业级隔离 |
 | 帧数 < 15 | `stage1_ingest.json` 的 `frames` 与 `rejected` | 提高 `fps`，提高 `max_frames`，或重拍（走慢点、别转身太快） |
 | 注册率 < 60% | `median_reprojection_px`、`registered_ratio` | 换 `engine="colmap"`；纹理太少就补拍 |
@@ -129,11 +129,11 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 
 ```
 pb_budget(profile="low")                 # 只读时返回三档参数 + 当前生效值；带参数就真的钉核、限线程、设空转
-pb_run(video, out, profile="low", cam_height=1.45)          # 640 px / 不补点 / 钉 2 核 / 阶段间喘 2 s
-pb_run(video, out, profile="low", densify=true)             # 同上但补点：密度约 309 /m²，仍只占 1.5 核 / 1.8 GB
+pb_run(video, out, profile="low", cam_height=1.45)          # 640 px / 补点 / 钉 2 核 / 阶段间喘 2 s -> 密度约 309 /m²
+pb_run(video, out, profile="low", densify=false)            # 只要预览：密度约 57 /m²
 ```
 
-三档的实测差异（同一条 60 帧视频）：`fast` 平均 9.43 核 / 7.2 GB；`balanced` 3.14 核 / 6.4 GB；`low` 1.54 核 / 1.8 GB。**降档牺牲的是点密度，不是几何正确性**，所以 `--low` 不补点只够预览（密度 57，低于 150 门槛），要交付必须补点。
+三档的实测差异（同一条 60 帧视频）：`fast` 平均 9.43 核 / 7.2 GB；`balanced` 3.14 核 / 6.4 GB；`low` 1.54 核 / 1.8 GB。**降档牺牲的是点密度，不是几何正确性**。低配档默认就补点（309 /m²，高于 150 门槛）；只有显式 `densify=false` 才降到 57 /m² 的预览级。
 
 两条必须说清楚的：
 

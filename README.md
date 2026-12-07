@@ -78,8 +78,8 @@ job/
 默认档假设"机器是自己的、核是无限的"。在这台 15.4 GB / 20 核办公本上，旧默认一次 60 帧作业峰值 **7.2 GB、平均 9.43 核**——机器还能用，但风扇不会同意，而且三作业并发会整批退出。三个档位把这件事做成参数：
 
 ```bash
-pbridge run clip.mp4 ./job --low                # 办公本：640 px / 不补点 / 钉 2 核 / 阶段间喘 2 s
-pbridge run clip.mp4 ./job --low --densify      # 同上但补点：密度 309 /m²，仍然 1.5 核 / 1.8 GB
+pbridge run clip.mp4 ./job --low                # 办公本：640 px / 补点 / 钉 2 核 / 阶段间喘 2 s
+pbridge run clip.mp4 ./job --low --no-densify   # 只想要预览：密度 57 /m²，墙钟再省 10 s
 pbridge run clip.mp4 ./job --threads 6          # 只改核数上限，其他照默认
 pbridge run clip.mp4 ./job --dilate 5           # 阶段之间多让出 CPU（时间膨胀）
 pbridge batch a.mp4 b.mp4 c.mp4 -o ./jobs --low # 串行、失败隔离、作业级续跑
@@ -89,14 +89,15 @@ pbridge batch a.mp4 b.mp4 c.mp4 -o ./jobs --low # 串行、失败隔离、作业
 |---|---|---|---|---|---|---|
 | `--fast`（旧行为） | 30 | 82,797 | 501 | 79.5 s | 9.43 | 7.2 GB |
 | `--profile balanced`（默认） | 30 | 83,052 | 513 | 134.3 s | 3.14 | 6.4 GB |
-| `--low --densify` | 30 | 50,319 | 309 | 82.2 s | 1.50 | 1.8 GB |
-| `--low`（预览） | 30 | 9,294 | 57 | 72.3 s | 1.54 | 1.8 GB |
+| `--low`（默认补点） | 30 | 50,319 | 309 | 82.2 s | 1.50 | 1.8 GB |
+| `--low --no-densify`（预览） | 30 | 9,294 | 57 | 72.3 s | 1.54 | 1.8 GB |
+| `--low --proc-max-dim 720` | 30 | 59,879 | 381 | 122.8 s | 1.58 | 2.9 GB |
 
 三件事值得记住：
 
 - **只设 `OMP_NUM_THREADS` 没用**。COLMAP 的 SIFT 匹配器按 `hardware_concurrency` 自建线程池，环境变量管不到；真正兜住整机可用性的是**进程亲和性**（`--threads N` 同时钉核与限线程）。
 - **时间膨胀是有账的**：`summary.pace = {"dilate_s": 2.0, "ticks": 4, "slept_s": 8.0}`。低配档 72.3 s 里有 8.0 s 是刻意空转，换来的是没有尖峰。
-- **低配档牺牲密度，不牺牲几何**：`--low` 的密度 57 只够预览；要交付就用 `--low --densify`（309 /m²）。
+- **低配档默认就补点**：`--low` 出 309 /m²（高于 150 门槛），不再需要记额外的开关；只想要预览再加 `--no-densify`（57 /m²）。想要更密可以 `--proc-max-dim 720`（381 /m²），代价是墙钟 +50%、内存到 2.9 GB。
 
 `pbridge batch` 的并发数跟随档位（low 1 / balanced 2 / fast 4）。**并发是内存换来的**：每个作业峰值 6.4 GB，余量不足 8 GB 时请留在 1。作业级跳过已验证：完成的作业再跑一遍是 52.7 s → 0.9 s。
 
