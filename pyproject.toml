@@ -31,7 +31,9 @@ dev = ["pytest>=7"]
 pbridge = "pointbridge.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/"
+Homepage = "https://github.com/2652208076/pointbridge"
+Repository = "https://github.com/2652208076/pointbridge"
+Issues = "https://github.com/2652208076/pointbridge/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
