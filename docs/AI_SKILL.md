@@ -97,6 +97,8 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 
 | 现象 | 先看什么 | 怎么改 |
 |---|---|---|
+| 机器卡 / 内存不足 / 风扇狂转 | `pb_budget()` 的 `in_force` | 先 `pb_budget(profile="low")` 再跑；要交付点云加 `densify=true`；批量留在 `workers=1` |
+| 作业跑到一半中断 | `manifest.json` 各 stage 的 `ok` | 原命令重跑即可续跑（已完成阶段秒级跳过）；批量用 `pbridge batch` 才带作业级隔离 |
 | 帧数 < 15 | `stage1_ingest.json` 的 `frames` 与 `rejected` | 提高 `fps`，提高 `max_frames`，或重拍（走慢点、别转身太快） |
 | 注册率 < 60% | `median_reprojection_px`、`registered_ratio` | 换 `engine="colmap"`；纹理太少就补拍 |
 | 注册率卡在"一个窗口的比例"（如 30/60） | `engine.json.chunked.chunk_edges` 是否为空、`loop.cross_edges` | 窗口间没有共享帧：把 `loop=True` 打开让跨窗口回环边成边；仍为 0 就增大重叠帧或降低 `loop_min_gap` |
@@ -120,6 +122,23 @@ pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
 - 对象标签来自尺寸启发式：不要说"识别出了桌子"，要说"有一个约 1.1×1.1×0.7 m 的簇，按尺寸判为桌类候选"。
 - 单位不是 `m` 时，所有尺寸都要带单位后缀 `su`，并主动说明"缺少尺度锚点"。
 - QA 是 `warn` 时，把没过的检查项**原样告诉用户**，不要自己下"没问题"的结论。
+
+### H. 机器不够：先降档，再谈精度
+
+用户说"电脑卡 / 风扇狂转 / 内存不够 / 别占满"时，不要只会建议换机器——先调资源预算，再决定要不要补点：
+
+```
+pb_budget(profile="low")                 # 只读时返回三档参数 + 当前生效值；带参数就真的钉核、限线程、设空转
+pb_run(video, out, profile="low", cam_height=1.45)          # 640 px / 不补点 / 钉 2 核 / 阶段间喘 2 s
+pb_run(video, out, profile="low", densify=true)             # 同上但补点：密度约 309 /m²，仍只占 1.5 核 / 1.8 GB
+```
+
+三档的实测差异（同一条 60 帧视频）：`fast` 平均 9.43 核 / 7.2 GB；`balanced` 3.14 核 / 6.4 GB；`low` 1.54 核 / 1.8 GB。**降档牺牲的是点密度，不是几何正确性**，所以 `--low` 不补点只够预览（密度 57，低于 150 门槛），要交付必须补点。
+
+两条必须说清楚的：
+
+- 只设环境变量没用——COLMAP 自建线程池。真要收住是**亲和性**（`--threads N` 同时钉核与限线程）。
+- 批量并发是内存换的：每个作业峰值约 6.4 GB，内存余量 < 8 GB 就留在 `workers=1`（低配档默认就是 1）。
 
 ## 4. 什么时候必须停下来问人
 

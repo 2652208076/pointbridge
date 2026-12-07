@@ -23,6 +23,7 @@ from . import chunked, clean, dense, loop, report
 from . import export as exp
 from . import cloud, engine_colmap, slam, viewer, videoio, world
 from .cloud import core_bounds
+from .budget import Pace
 from .util import VERSION, jdump, jload, log, now_iso, sha256_file, Timer
 
 STAGE_ORDER = ["ingest", "reconstruct", "calibrate", "world_model", "export"]
@@ -63,6 +64,66 @@ def _finish(job: Path, name: str, t: Timer, outputs: dict | None = None) -> None
     m["stages"].setdefault(name, {})
     m["stages"][name].update({"ms": t.ms, "ok": True, "outputs": outputs or {}})
     _save_manifest(job, m)
+
+
+# ------------------------------------------------------------------ resume
+def _can_skip(job: Path, name: str, want: dict, need: tuple[str, ...]) -> bool:
+    """这一阶段能不能直接跳过：已完成、没被后面的阶段带脏、参数没变、产物在。
+
+    只比 want 里出现的键，不比整份参数字典——引擎 auto 会在运行时解析成
+    colmap，整份比对会让"同样的命令"看起来像换了参数。
+    """
+    m = _load_manifest(job)
+    st = m["stages"].get(name) or {}
+    if not st.get("ok") or st.get("stale"):
+        return False
+    got = st.get("params") or {}
+    for k, v in want.items():
+        if k in got and got[k] != v:
+            return False
+    return all((job / f).exists() for f in need)
+
+
+def _load_ingest(job: Path) -> dict:
+    meta = jload(job / "stage1_ingest.json")
+    K = jload(job / "sparse" / "intrinsics.json")
+    return {"job": str(job), "frames": len(meta["frames"]), "proc": meta["proc"],
+            "intrinsics": K["K"], "stage_file": str(job / "stage1_ingest.json")}
+
+
+def _load_reconstruct(job: Path) -> dict:
+    eng = jload(job / "sparse" / "engine.json")
+    sp = np.load(job / "sparse" / "sparse.npz", allow_pickle=False)
+    st = eng["stats"]
+    return {"job": str(job), "engine": eng["engine"], "points": int(len(sp["points"])),
+            "cameras": int(st["registered"]), "median_reproj_px": round(st["median"], 3),
+            "mean_track_len": round(st.get("mean_track_len", 0.0), 2),
+            "registered_ratio": round(st["registered"] / max(st["frames"], 1), 3),
+            "retired_points": st.get("retired", 0)}
+
+
+def _load_calibrate(job: Path) -> dict:
+    cal = jload(job / "calib" / "calibration.json")
+    return {"scale": cal["scale"], "frame": cal["frame"], "gravity": cal["gravity"]}
+
+
+def _load_world(job: Path) -> dict:
+    w = jload(job / "world" / "world.json")
+    return {"job": str(job), "stats": w["stats"], "objects": w.get("layers", {}).get("objects", [])[:10],
+            "floor_area_m2": w["layers"]["floor_plan"].get("area"),
+            "world_json": str(job / "world" / "world.json")}
+
+
+def _load_export(job: Path) -> dict:
+    qa = jload(job / "report" / "qa.json")
+    pts = np.load(job / "world" / "points.npz", allow_pickle=False)["points"]
+    w = jload(job / "world" / "world.json")
+    files = {k: v for k, v in (_load_manifest(job)["stages"].get("export", {}).get("outputs") or {}).items()
+             if isinstance(v, str)}
+    return {"stats": exp.point_stats(pts, floor_area=w["layers"]["floor_plan"].get("area")),
+            "files": files, "qa": {"verdict": qa["verdict"],
+                                   "failed_checks": qa["failed_checks"]},
+            "qa_json": str(job / "report" / "qa.json")}
 
 
 def default_job_dir(video: Path, base: Path | None = None) -> Path:
@@ -643,23 +704,68 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
         ref_points: list[float] | None = None, clean_cloud: bool = True,
         clean_envelope: float = 2.2, clean_sigma: float = 3.0,
         dense_features: int = 6000, loop_closure: bool = True,
-        loop_min_gap: int = 12, global_ba: bool = True) -> dict:
+        loop_min_gap: int = 12, global_ba: bool = True, resume: bool = True,
+        dilate: float = 0.0) -> dict:
     video = Path(video).expanduser().resolve()
     job = Path(job).expanduser().resolve() if job else default_job_dir(video)
     job.mkdir(parents=True, exist_ok=True)
     t = Timer()
-    ingest(video, job, fps=fps, max_frames=max_frames,
-           proc_max_dim=proc_max_dim, fov_h=fov_h)
-    recon = reconstruct(job, nfeatures=nfeatures, window=window, densify=densify,
-                        engine=engine, chunk=chunk, chunk_overlap=chunk_overlap,
-                        clean_cloud=clean_cloud, clean_envelope=clean_envelope,
-                        clean_sigma=clean_sigma, dense_features=dense_features,
-                        loop_closure=loop_closure, loop_min_gap=loop_min_gap,
-                        global_ba=global_ba)
-    cal = calibrate(job, cam_height=cam_height, scale=scale, up_axis=up_axis,
-                    ref_distance=ref_distance, ref_points=ref_points)
-    wor = world_model(job, voxel=voxel, cluster_eps=cluster_eps)
-    ex = export(job, title=title)
+    pace = Pace(dilate)
+    # 续跑：每一步先看"是不是已经做过、参数一样、产物还在"，是就跳过并把
+    # 结果从磁盘读回来。改一个 world 参数不该让 20 秒的补点重来一遍。
+    ing = None
+    if resume and _can_skip(job, "ingest", {"fps": fps, "max_frames": max_frames,
+                                           "proc_max_dim": proc_max_dim, "fov_h": fov_h},
+                            ("stage1_ingest.json",)):
+        ing = _load_ingest(job)
+        log(f"run: ingest skipped (already done, {ing['frames']} keyframes)")
+    if ing is None:
+        ingest(video, job, fps=fps, max_frames=max_frames,
+               proc_max_dim=proc_max_dim, fov_h=fov_h)
+    pace.tick("ingest")
+    n_frames = len(jload(job / "stage1_ingest.json")["frames"])
+    use_chunk = chunk if (chunk and n_frames > chunk) else 0
+    if resume and _can_skip(job, "reconstruct",
+                            {"nfeatures": nfeatures, "window": window, "densify": densify,
+                             "max_points": 200_000, "engine_requested": engine,
+                             "chunk": use_chunk, "chunk_overlap": chunk_overlap,
+                             "loop_closure": bool(loop_closure),
+                             "loop_min_gap": int(loop_min_gap), "global_ba": bool(global_ba)},
+                            ("sparse/sparse.npz", "sparse/engine.json")):
+        recon = _load_reconstruct(job)
+        log(f"run: reconstruct skipped (already done, {recon['points']} points)")
+    else:
+        recon = reconstruct(job, nfeatures=nfeatures, window=window, densify=densify,
+                            engine=engine, chunk=chunk, chunk_overlap=chunk_overlap,
+                            clean_cloud=clean_cloud, clean_envelope=clean_envelope,
+                            clean_sigma=clean_sigma, dense_features=dense_features,
+                            loop_closure=loop_closure, loop_min_gap=loop_min_gap,
+                            global_ba=global_ba)
+    pace.tick("reconstruct")
+    if resume and _can_skip(job, "calibrate",
+                            {"cam_height": cam_height, "scale": scale, "up_axis": up_axis,
+                             "ref_distance": ref_distance, "ref_points": ref_points},
+                            ("calib/calibration.json", "calib/cloud.npz")):
+        cal = _load_calibrate(job)
+        log("run: calibrate skipped (already done)")
+    else:
+        cal = calibrate(job, cam_height=cam_height, scale=scale, up_axis=up_axis,
+                        ref_distance=ref_distance, ref_points=ref_points)
+    pace.tick("calibrate")
+    if resume and _can_skip(job, "world_model",
+                            {"voxel": voxel, "cluster_eps": cluster_eps},
+                            ("world/world.json", "world/points.npz")):
+        wor = _load_world(job)
+        log("run: world_model skipped (already done)")
+    else:
+        wor = world_model(job, voxel=voxel, cluster_eps=cluster_eps)
+    pace.tick("world")
+    if resume and _can_skip(job, "export", {"title": title},
+                            ("report/qa.json", "world/points.npz")):
+        ex = _load_export(job)
+        log("run: export skipped (already done)")
+    else:
+        ex = export(job, title=title)
     m = _load_manifest(job)
     m["total_ms"] = t.ms
     _save_manifest(job, m)
@@ -675,6 +781,7 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
         "objects": wor["stats"]["objects"],
         "density_ppm2": ex["stats"].get("density_ppm2"),
         "total_s": round(t.ms / 1000, 2),
+        "pace": pace.summary(),
         "files": ex["files"],
     }
     m["summary"] = summary

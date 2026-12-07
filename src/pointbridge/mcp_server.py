@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import pipeline, world
+from . import budget, pipeline, world
 from . import benchmark, synthetic
 from .util import VERSION, jload, log
 
@@ -205,6 +205,22 @@ TOOLS = [
                         "required": ["out"]},
     },
     {
+        "name": "pb_budget",
+        "description": "Read or set the resource ceiling before a long run. Returns the three "
+                       "profiles (low / balanced / fast) and what is actually in force now. "
+                       "Calling it with a profile pins the process to that many cores, caps "
+                       "OpenMP/OpenBLAS threads and sets the stage-to-stage idle (time dilation). "
+                       "It is read-only when called without arguments.",
+        "inputSchema": {"type": "object",
+                        "properties": {
+                            "profile": {"type": "string", "enum": ["low", "balanced", "fast"],
+                                        "description": "low = laptop-safe preview, balanced = default, fast = unlimited"},
+                            "threads": {"type": "integer", "description": "core / thread ceiling"},
+                            "dilate": {"type": "number", "description": "seconds of deliberate idle between stages"},
+                            "no_gpu": {"type": "boolean", "description": "hide the GPU from OpenCV / numpy"}},
+                        "required": []},
+    },
+    {
         "name": "pb_bench",
         "description": "Score an existing job against a ground-truth JSON (synthetic.py format).",
         "inputSchema": {"type": "object",
@@ -215,13 +231,29 @@ TOOLS = [
 
 
 # ------------------------------------------------------------------ dispatch
+def _budget(a: dict) -> dict:
+    """读/设资源上限。不带参数就是读——调用它是安全的。"""
+    b = budget.apply_early(profile=a.get("profile"), threads=a.get("threads"),
+                           dilate=a.get("dilate"), no_gpu=bool(a.get("no_gpu")))
+    return {"in_force": {"profile": b["profile"], "threads": b["threads"],
+                         "cores": b.get("cores"), "dilate_s": b["dilate"]},
+            "describe": budget.describe(b),
+            "profiles": {k: {kk: vv for kk, vv in v.items() if kk != "note"} | {"note": v["note"]}
+                         for k, v in budget.PROFILES.items()},
+            "env": b["env"]}
+
+
 def _run_all(a: dict) -> dict:
-    return pipeline.run(a["video"], a.get("out"), fps=a.get("fps", 2.0),
-                        max_frames=a.get("max_frames", 100),
-                        proc_max_dim=a.get("proc_max_dim", 960),
+    b = _budget(a)                                   # 让模型能按机器"降档"再跑
+    spec = budget.PROFILES[b["in_force"]["profile"]]
+    return pipeline.run(a["video"], a.get("out"),
+                        fps=a.get("fps") or spec["fps"],
+                        max_frames=a.get("max_frames") or spec["max_frames"],
+                        proc_max_dim=a.get("proc_max_dim") or spec["proc_max_dim"],
                         fov_h=a.get("fov_h", 65.0), cam_height=a.get("cam_height"),
                         scale=a.get("scale"), voxel=a.get("voxel", 0.06),
-                        densify=a.get("densify", True),
+                        densify=a.get("densify") if a.get("densify") is not None else spec["dense"],
+                        dilate=b["in_force"]["dilate_s"],
                         cluster_eps=a.get("cluster_eps", 0.22),
                         chunk=a.get("chunk", 0), chunk_overlap=a.get("chunk_overlap", 18),
                         ref_distance=a.get("ref_distance"), ref_points=a.get("ref_points"),
@@ -304,6 +336,7 @@ DISPATCH = {
                                              top_n=a.get("top_n", 10)),
     "pb_status": lambda a: pipeline.status(a["job"]),
     "pb_query": _query,
+    "pb_budget": _budget,
     "pb_list_jobs": _jobs,
     "pb_demo": _demo,
     "pb_bench": lambda a: benchmark.score_job(a["job"], a["gt"]),

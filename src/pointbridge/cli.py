@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import benchmark, pipeline, world
+from . import benchmark, budget, pipeline, world
 from .util import VERSION, jload, log
 
 
@@ -70,18 +70,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"pointbridge {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    def _budget_flags(sp):
+        # 每个子命令都认这几个开关：低配不是"另一种模式"，是随时可以调的气门。
+        for kw in (dict(flags=("--profile",), choices=sorted(budget.PROFILES), default=None,
+                        help="resource profile (default balanced)"),
+                   dict(flags=("--threads",), type=int, default=None,
+                        help="thread ceiling; 0 = leave it to the OS"),
+                   dict(flags=("--dilate",), type=float, default=None,
+                        help="seconds of deliberate idle between stages"),
+                   dict(flags=("--no-gpu",), action="store_true",
+                        help="hide the GPU from OpenCV / numpy"),
+                   dict(flags=("--low",), action="store_true",
+                        help="shorthand for --profile low"),
+                   dict(flags=("--fast",), action="store_true",
+                        help="shorthand for --profile fast")):
+            try:
+                sp.add_argument(*kw.pop("flags"), **kw)
+            except Exception:
+                pass
+
+    def _sub(name, **kw):
+        sp = sub.add_parser(name, **kw)
+        _budget_flags(sp)
+        return sp
+
     def add_job_args(sp):
         sp.add_argument("job", help="job directory")
         sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # run
-    sp = sub.add_parser("run", help="video -> full world (all stages)")
+    sp = _sub("run", help="video -> full world (all stages)")
     sp.add_argument("video")
     sp.add_argument("job", nargs="?", help="job directory (same as -o)")
     sp.add_argument("-o", "--out", help="job directory")
-    sp.add_argument("--fps", type=float, default=2.0)
-    sp.add_argument("--max-frames", type=int, default=100)
-    sp.add_argument("--proc-max-dim", type=int, default=960)
+    sp.add_argument("--fps", type=float, default=None)
+    sp.add_argument("--max-frames", type=int, default=None)
+    sp.add_argument("--proc-max-dim", type=int, default=None)
     sp.add_argument("--fov-h", type=float, default=65.0, help="horizontal FOV in degrees")
     sp.add_argument("--cam-height", type=float, help="camera height above floor (m) -> metric scale")
     sp.add_argument("--scale", type=float, help="metres per scene unit")
@@ -91,6 +115,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--voxel", type=float, default=0.06)
     sp.add_argument("--no-densify", action="store_true",
                     help="skip the CPU semi-dense pass")
+    sp.add_argument("--densify", action="store_true",
+                    help="force the semi-dense pass on (low profile turns it off)")
     sp.add_argument("--no-clean", action="store_true",
                     help="skip outlier cleaning (radial envelope + SOR + error tail)")
     sp.add_argument("--clean-envelope", type=float, default=2.2,
@@ -110,20 +136,36 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--title")
     sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto",
                     help="reconstruction backend (auto = colmap when installed)")
+    sp.add_argument("--no-resume", action="store_true",
+                    help="re-run every stage even when it is already done")
     sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    # batch
+    sp = _sub("batch", help="many videos at once: concurrent, resume, failure isolation")
+    sp.add_argument("videos", nargs="+")
+    sp.add_argument("-o", "--out-root", help="job root directory (default ./jobs)")
+    sp.add_argument("--workers", type=int, default=None,
+                    help="concurrent jobs (default: from the resource profile)")
+    sp.add_argument("--no-resume", action="store_true",
+                    help="re-run jobs that are already complete")
+    sp.add_argument("--batch-out", help="where to write batch.json / batch.md")
+    sp.add_argument("--fps", type=float, default=None)
+    sp.add_argument("--max-frames", type=int, default=None)
+    sp.add_argument("--cam-height", type=float, help="camera height above floor (m)")
+    sp.add_argument("--scale", type=float)
+
     # ingest
-    sp = sub.add_parser("ingest", help="stage 1: keyframes + intrinsics")
+    sp = _sub("ingest", help="stage 1: keyframes + intrinsics")
     sp.add_argument("video")
     sp.add_argument("-o", "--out", dest="job", required=True)
-    sp.add_argument("--fps", type=float, default=2.0)
-    sp.add_argument("--max-frames", type=int, default=100)
-    sp.add_argument("--proc-max-dim", type=int, default=960)
+    sp.add_argument("--fps", type=float, default=None)
+    sp.add_argument("--max-frames", type=int, default=None)
+    sp.add_argument("--proc-max-dim", type=int, default=None)
     sp.add_argument("--fov-h", type=float, default=65.0)
     sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # reconstruct
-    sp = sub.add_parser("reconstruct", help="stage 2: sparse SfM")
+    sp = _sub("reconstruct", help="stage 2: sparse SfM")
     add_job_args(sp)
     sp.add_argument("--nfeatures", type=int, default=4000)
     sp.add_argument("--window", type=int, default=6)
@@ -141,7 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--clean-sigma", type=float, default=3.0)
 
     # calibrate
-    sp = sub.add_parser("calibrate", help="stage 3: gravity / origin / scale")
+    sp = _sub("calibrate", help="stage 3: gravity / origin / scale")
     add_job_args(sp)
     sp.add_argument("--cam-height", type=float)
     sp.add_argument("--scale", type=float)
@@ -151,14 +193,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-refine-ground", action="store_true")
 
     # world
-    sp = sub.add_parser("world", help="stage 4: occupancy / floor plan / objects")
+    sp = _sub("world", help="stage 4: occupancy / floor plan / objects")
     add_job_args(sp)
     sp.add_argument("--voxel", type=float, default=0.06)
     sp.add_argument("--cluster-eps", type=float, default=0.22)
     sp.add_argument("--min-object-points", type=int, default=40)
 
     # export
-    sp = sub.add_parser("export", help="stage 5: PLY/OBJ/GLB/LAS/GeoJSON/viewer/QA")
+    sp = _sub("export", help="stage 5: PLY/OBJ/GLB/LAS/GeoJSON/viewer/QA")
     add_job_args(sp)
     sp.add_argument("--title")
     sp.add_argument("--no-mesh", action="store_true")
@@ -166,19 +208,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-view-points", type=int, default=120_000)
 
     # qa
-    sp = sub.add_parser("qa", help="re-run the quality gates (exit 2 on fail with --strict)")
+    sp = _sub("qa", help="re-run the quality gates (exit 2 on fail with --strict)")
     add_job_args(sp)
     sp.add_argument("--strict", action="store_true")
     sp.add_argument("--gate", action="append", default=[],
                     help="override a threshold, e.g. --gate min_density_ppm2=300")
 
     # report
-    sp = sub.add_parser("report", help="one-page acceptance report (HTML)")
+    sp = _sub("report", help="one-page acceptance report (HTML)")
     add_job_args(sp)
     sp.add_argument("--title")
 
     # loop
-    sp = sub.add_parser("loop", help="loop-closure audit on an existing reconstruction")
+    sp = _sub("loop", help="loop-closure audit on an existing reconstruction")
     add_job_args(sp)
     sp.add_argument("--min-gap", type=int, default=12,
                     help="ignore frame pairs closer than N in time")
@@ -186,11 +228,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--top", type=int, default=10)
 
     # status
-    sp = sub.add_parser("status", help="manifest / stage state")
+    sp = _sub("status", help="manifest / stage state")
     add_job_args(sp)
 
     # query
-    sp = sub.add_parser("query", help="query a finished world")
+    sp = _sub("query", help="query a finished world")
     add_job_args(sp)
     sp.add_argument("--action", choices=["summary", "objects", "height", "clearance", "path"],
                     default="summary")
@@ -203,12 +245,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=20)
 
     # bench
-    sp = sub.add_parser("bench", help="score a job against ground truth")
+    sp = _sub("bench", help="score a job against ground truth")
     add_job_args(sp)
     sp.add_argument("--gt", required=True)
 
     # demo
-    sp = sub.add_parser("demo", help="synthetic self-test (render + reconstruct + score)")
+    sp = _sub("demo", help="synthetic self-test (render + reconstruct + score)")
     sp.add_argument("-o", "--out", required=True, help="output directory")
     sp.add_argument("--frames", type=int, default=60)
     sp.add_argument("--voxel", type=float, default=0.06)
@@ -218,7 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("mcp", help="run MCP server on stdio")
 
     # info
-    sp = sub.add_parser("info", help="capabilities, conventions, version")
+    sp = _sub("info", help="capabilities, conventions, version")
     sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     return p
 
@@ -226,6 +268,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     js = bool(getattr(args, "json", False))
+    b = budget.activate(args)
+    if args.cmd not in ("info", "mcp", "status", "list", "query", "demo"):
+        print(budget.summary_line(b), file=sys.stderr)
 
     try:
         if args.cmd == "mcp":
@@ -252,13 +297,30 @@ def main(argv: list[str] | None = None) -> int:
                              proc_max_dim=args.proc_max_dim, fov_h=args.fov_h,
                              cam_height=args.cam_height, scale=args.scale,
                              ref_distance=args.ref_distance, ref_points=args.ref_points,
-                             voxel=args.voxel, densify=not args.no_densify,
+                             voxel=args.voxel, densify=(args.densify or not args.no_densify),
                              chunk=args.chunk, chunk_overlap=args.chunk_overlap,
                              cluster_eps=args.cluster_eps, title=args.title,
                              engine=args.engine, loop_closure=not args.no_loop,
                              loop_min_gap=args.loop_min_gap,
-                             global_ba=not args.no_global_ba)
+                             global_ba=not args.no_global_ba,
+                             resume=not args.no_resume, dilate=b["dilate"])
             _out(s, js, _fmt_run(s))
+            return 0
+
+        if args.cmd == "batch":
+            from .batch import batch
+            root = Path(args.out_root or (Path.cwd() / "jobs"))
+            items = [{"video": str(Path(v).expanduser().resolve()),
+                      "job": str((root / Path(v).stem.replace(" ", "_")[:40]).resolve())}
+                     for v in args.videos]
+            r = batch(items, workers=args.workers, resume=not args.no_resume,
+                      out_dir=args.batch_out, fps=args.fps, max_frames=args.max_frames,
+                      cam_height=args.cam_height, scale=args.scale,
+                      proc_max_dim=args.proc_max_dim, nfeatures=args.nfeatures,
+                      densify=not args.no_densify, dilate=b["dilate"])
+            _out(r, js, f"batch: {r['succeeded']}/{r['jobs']} ok, "
+                        f"{len(r['skipped'])} skipped, wall {r['wall_s']} s "
+                        f"(serial {r['serial_s']} s, x{r['speedup']})")
             return 0
 
         if args.cmd == "ingest":
@@ -270,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "reconstruct":
             r = pipeline.reconstruct(args.job, nfeatures=args.nfeatures, window=args.window,
-                                      densify=not args.no_densify, max_points=args.max_points,
+                                      densify=(args.densify or not args.no_densify),
+                                      max_points=args.max_points,
                                       engine=args.engine, chunk=args.chunk,
                                       chunk_overlap=args.chunk_overlap,
                                       dense_features=args.dense_features,

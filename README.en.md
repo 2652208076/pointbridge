@@ -48,6 +48,29 @@ job/
 └── report/qa.json|qa.md    pass / warn / fail with per-check values
 ```
 
+## Making it run on a normal laptop: budget, core pinning, time dilation
+
+The old default assumed an idle workstation. On a 15.4 GB / 20-core laptop a single 60-frame job peaked at **7.2 GB and averaged 9.43 cores**, and a three-way batch died after eight minutes. Three profiles make that a parameter:
+
+```bash
+pbridge run clip.mp4 ./job --low                # 640 px / no densify / pinned to 2 cores / 2 s idle between stages
+pbridge run clip.mp4 ./job --low --densify      # same, but densified: 309 pts/m2 at 1.5 cores / 1.8 GB
+pbridge run clip.mp4 ./job --threads 6          # just cap the cores
+pbridge batch a.mp4 b.mp4 c.mp4 -o ./jobs --low # serial, failure-isolated, job-level resume
+```
+
+| profile | frames | points | density /m2 | wall | avg cores | peak RSS |
+|---|---|---|---|---|---|---|
+| `--fast` (old behaviour) | 30 | 82,797 | 501 | 79.5 s | 9.43 | 7.2 GB |
+| `--profile balanced` (default) | 30 | 83,052 | 513 | 134.3 s | 3.14 | 6.4 GB |
+| `--low --densify` | 30 | 50,319 | 309 | 82.2 s | 1.50 | 1.8 GB |
+| `--low` (preview) | 30 | 9,294 | 57 | 72.3 s | 1.54 | 1.8 GB |
+
+Two things worth knowing:
+
+- **Setting `OMP_NUM_THREADS` alone does nothing here.** COLMAP builds its own SIFT matcher pool from `hardware_concurrency`; the real lever is process affinity (`--threads N` pins cores *and* caps threads).
+- **Time dilation is accounted for**: `summary.pace = {"dilate_s": 2.0, "ticks": 4, "slept_s": 8.0}`. 8 of the 72.3 s in the low profile are deliberate idle, traded for a flat CPU curve.
+
 ## Reconstruction engines
 
 | engine | what it is | benchmark (9×9×3 m room, 30 keyframes) |
