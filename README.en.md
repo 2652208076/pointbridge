@@ -156,6 +156,8 @@ Final five-window result: 60/60 registered, median reprojection 0.21 px, 13,922 
 
 **But there is a price for slicing this fine**: the shape is right while the *metric scale* drifts. On the same clip the rigid ATE (no scale fit) is **2.15 m** and only drops to **7.3 cm** when scale is fitted; the three-window run's rigid ATE is **0.096 m**. More windows and more pruned edges means more room for global scale to wander. Practically: keep windows at 30-45 frames; use very fine slicing to answer "does it connect", not to quote metric sizes.
 
+(v0.10.0 correction: that 2.15 m was in *scene units*, not metres. What actually happens is that camera-height anchoring inflates the whole map by 17%, while the floor plane itself is only good to about ±14% — see the next section.)
+
 Measured on the same 60-frame two-lap clip sliced into three windows with `--chunk 20 --chunk-overlap 0`, so **no window shares a single frame with another**:
 
 | metric | value |
@@ -175,6 +177,21 @@ Note that 13.1%-spread edge: it looks suspicious on its own, yet the loop closes
 ```bash
 pbridge run loop_scene.mp4 -o job --chunk 20 --chunk-overlap 0 --cam-height 1.45
 ```
+
+## After the merge: a global pose refinement that must earn its keep
+
+Merged windows agree on where the cameras are, which is not the same as every pixel agreeing with every point. So the merge is followed by a global refinement that **keeps the points and moves only the cameras**: points fixed, 6 dof per frame, minimising reprojection over all observations. Rotation is parameterised as a left increment (`R <- Exp(dw) R`), which makes the Jacobian analytic and the normal equations `6 x frames` — independent of the point count.
+
+The important part is the **adoption threshold**: the pose set is replaced only when the median reprojection drops by at least 1%. That threshold was measured, not guessed:
+
+| job | observations | median before -> after | gain | adopted | ATE (scale fitted) |
+|---|---|---|---|---|---|
+| five windows of 12 (60 frames, two laps) | 98,924 | 1.899 -> 1.879 px | **1.05%** | yes (511 ms / 3 iters) | 7.32 -> **7.18 cm** |
+| four windows of 45 (120 frames) | 314,583 | 2.603 -> 2.597 px | 0.22% | **no** | stays 1.17 cm (forcing it gives 1.23 cm) |
+
+The reason is plain: per-observation localisation noise is already around 2.6 px, while the per-frame systematic offset is only 0.1-0.4 px. The poses sit right on that noise floor, so further tweaking trades noise for noise. This release prefers to report "not much left to fix" over turning a fraction of a percent into a headline.
+
+`--no-global-ba` turns it off; the report always states the before/after median, the gain and whether it was adopted.
 
 ## Calibration: only claims what it measures
 

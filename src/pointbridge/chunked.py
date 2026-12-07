@@ -163,7 +163,8 @@ def _resid_frac(placed_a: dict, placed_b: dict, cams_a: dict, cams_b: dict,
 def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
                 chunk: int = 60, overlap: int = 18, engine: str = "native",
                 merge_voxel_frac: float = 0.008, max_align_resid_frac: float = 0.08,
-                engine_fn=None, loop_global: dict | None = None, **sfm_kw) -> dict:
+                engine_fn=None, loop_global: dict | None = None,
+                global_ba: bool = True, **sfm_kw) -> dict:
     """按窗口重建并合并成一个整体稀疏模型。
 
     engine_fn(frames_subset, frames_dir, K, **kw) -> dict，默认走 native SfM。
@@ -401,7 +402,7 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
     use = [k for k in sorted(placed) if k not in dropped]
 
     # ---------------- 合并
-    all_cams, P, C, E, T, OP, OF = [], [], [], [], [], [], []
+    all_cams, P, C, E, T, OP, OF, XY = [], [], [], [], [], [], [], []
     off = 0
     for k in use:
         pl = placed[k]
@@ -416,6 +417,8 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
         T.append(np.asarray(o["track_len"], np.int32))
         OP.append(np.asarray(o["obs_pid"], np.int64) + off)
         OF.append(np.asarray(o["obs_frame"], np.int32))
+        XY.append(np.asarray(o["obs_xy"], np.float32) if "obs_xy" in o
+                  else np.zeros((len(o["obs_pid"]), 2), np.float32))
         off += n
 
     P = np.vstack(P) if P else np.zeros((0, 3))
@@ -424,13 +427,16 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
     T = np.concatenate(T) if T else np.zeros(0, np.int32)
     OP = np.concatenate(OP) if OP else np.zeros(0, np.int64)
     OF = np.concatenate(OF) if OF else np.zeros(0, np.int32)
+    XY = np.vstack(XY) if XY else np.zeros((0, 2), np.float32)
+    has_xy = bool(len(XY)) and float(np.abs(XY).max()) > 0
     n_merged = len(P)
 
     # 重叠区域同一物理点会被两块各建一次，按体素去重（保留误差最小的那次代表）
     if len(P) and merge_voxel_frac > 0:
         diag = float(np.linalg.norm(np.percentile(P, 95, 0) - np.percentile(P, 5, 0))) or 1.0
         voxel = max(1e-6, merge_voxel_frac * diag)
-        P, C, E, T, OP, OF = _voxel_dedup(P, C, E, T, OP, OF, voxel)
+        P, C, E, T, OP, OF, XY2 = _voxel_dedup(P, C, E, T, OP, OF, voxel, XY)
+        XY = XY2 if XY2 is not None else np.zeros((0, 2), np.float32)
         log(f"chunked merge: {n_merged} -> {len(P)} points after {voxel:.3f} su dedup")
 
     # 重叠帧会在相邻两块里各注册一次，同一帧只留观测最多的那个位姿
@@ -439,6 +445,18 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
         all_cams = _dedup_cameras(all_cams)
         log(f"chunked merge: {n_before} -> {len(all_cams)} cameras after frame dedup")
     all_cams.sort(key=lambda c: c["frame"])
+
+    # ---------------- 全局位姿精修：点不动，只让所有相机对着同一批点再对齐一次
+    # 分块的局部 BA 各管各的窗口，合并时的高斯-赛德尔只保证相机中心对得上；这里
+    # 直接把"重投影误差"当目标函数再优化一遍相机位姿（没有新的尺度自由度，不会
+    # 把已经锚定的米制尺度搞坏）。误差不变小就丢弃，保留原结果。
+    if __import__("os").environ.get("PB_DUMP_BA"):          # 调试用：现场存一份合并后的观测
+        np.savez("ba_dump.npz", P=P, OP=OP, OF=OF, XY=XY, K=K)
+    gba_stats = None
+    if has_xy and global_ba:
+        from . import gba
+        all_cams, gba_stats = gba.pose_only_ba(all_cams, P, OP, OF, XY, K)
+        all_cams.sort(key=lambda c: c["frame"])
 
     # ---------------- 回环：合并后用全局位姿复算极线残差
     # 块内回环对已经进了 COLMAP 的匹配，跨块回环对已经成了图上的边；这里统一用
@@ -480,6 +498,8 @@ def reconstruct(frames: list[dict], frames_dir: Path, K: np.ndarray, *,
           "chunk_edges": edge_rows, "graph_iterations": int(iters),
           "max_edge_resid_frac": round(float(max((r["rel"] for r in edge_rows), default=0.0)), 4),
           "align_residuals": [round(float(r["rel"]), 4) for r in edge_rows]}
+    if gba_stats:
+        st["global_ba"] = gba_stats
     if cyc["cycles"] or cycle_pruned:
         st["loop_cycle"] = {"cycles": cyc["cycles"], "ok": cyc["ok"],
                             "worst": cyc["worst"], "pruned": cycle_pruned,
@@ -503,7 +523,7 @@ def _dedup_cameras(cams: list[dict]) -> list[dict]:
     return [best[k] for k in sorted(best)]
 
 
-def _voxel_dedup(P, C, E, T, OP, OF, voxel: float):
+def _voxel_dedup(P, C, E, T, OP, OF, voxel: float, XY=None):
     """同一体素只留重投影误差最小的点，观测索引整体重映射。"""
     keys = np.floor(P / voxel).astype(np.int64)
     _, inv = np.unique(keys, axis=0, return_inverse=True)
@@ -525,4 +545,11 @@ def _voxel_dedup(P, C, E, T, OP, OF, voxel: float):
     OP2, OF2 = OP2[first].astype(np.int32), OF2[first].astype(np.int32)
     T2 = np.bincount(OP2, minlength=len(rep)).astype(np.int32) if len(OP2) else \
         np.zeros(len(rep), np.int32)
-    return P[rep], C[rep], E[rep], T2, OP2, OF2
+    XY2 = None
+    if XY is not None and len(XY):
+        # 观测被剔过两轮（无效点、重复观测），逐观测的量必须跟着同一组掩码走，
+        # 否则 XY 和 (OP, OF) 会错位——v0.10.0 第一版就栽在这儿：全局 BA 读到的
+        # 是别人的像素坐标，报出 276 px 的"重投影误差"，优化出来的位姿其实是
+        # 在拟合错配的观测。
+        XY2 = XY[obs_mask][first]
+    return P[rep], C[rep], E[rep], T2, OP2, OF2, XY2

@@ -132,7 +132,8 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                 max_point_error_px: float = 3.0, chunk: int = 0, chunk_overlap: int = 18,
                 dense_features: int = 6000, clean_cloud: bool = True,
                 clean_envelope: float = 2.2, clean_sigma: float = 3.0,
-                loop_closure: bool = True, loop_min_gap: int = 12) -> dict:
+                loop_closure: bool = True, loop_min_gap: int = 12,
+                global_ba: bool = True) -> dict:
     job = Path(job).expanduser().resolve()
     _require(job, "ingest")
     meta = jload(job / "stage1_ingest.json")
@@ -149,7 +150,8 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                 "chunk": chunk if use_chunk else 0,
                                 "chunk_overlap": chunk_overlap,
                                 "loop_closure": bool(loop_closure),
-                                "loop_min_gap": int(loop_min_gap)})
+                                "loop_min_gap": int(loop_min_gap),
+                                "global_ba": bool(global_ba)})
 
     if use_chunk:
         # 每块单独一个 COLMAP 工作目录，避免互相覆盖数据库
@@ -176,7 +178,7 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                   overlap=chunk_overlap, engine=eng,
                                   engine_fn=engine_fn, nfeatures=nfeatures,
                                   window=window, densify=densify,
-                                  loop_global=loop_global)
+                                  loop_global=loop_global, global_ba=global_ba)
         eng = out["stats"]["engine"]
     elif eng == "colmap":
         try:
@@ -265,7 +267,8 @@ def reconstruct(job: str | Path, *, nfeatures: int = 4000, window: int = 6,
                                            "chunked": {k: st[k] for k in
                                                        ("chunks", "chunks_used", "chunk_edges",
                                                         "graph_iterations", "max_edge_resid_frac",
-                                                        "points_merged_raw", "loop", "loop_cycle")
+                                                        "points_merged_raw", "loop", "loop_cycle",
+                                                        "global_ba")
                                                        if k in st} or None})
     _finish(job, "reconstruct", t, {"points": int(len(P)), "cameras": st["registered"],
                                     "engine": eng})
@@ -616,7 +619,7 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
         ref_points: list[float] | None = None, clean_cloud: bool = True,
         clean_envelope: float = 2.2, clean_sigma: float = 3.0,
         dense_features: int = 6000, loop_closure: bool = True,
-        loop_min_gap: int = 12) -> dict:
+        loop_min_gap: int = 12, global_ba: bool = True) -> dict:
     video = Path(video).expanduser().resolve()
     job = Path(job).expanduser().resolve() if job else default_job_dir(video)
     job.mkdir(parents=True, exist_ok=True)
@@ -627,7 +630,8 @@ def run(video: str | Path, job: str | Path | None = None, *, fps: float = 2.0,
                         engine=engine, chunk=chunk, chunk_overlap=chunk_overlap,
                         clean_cloud=clean_cloud, clean_envelope=clean_envelope,
                         clean_sigma=clean_sigma, dense_features=dense_features,
-                        loop_closure=loop_closure, loop_min_gap=loop_min_gap)
+                        loop_closure=loop_closure, loop_min_gap=loop_min_gap,
+                        global_ba=global_ba)
     cal = calibrate(job, cam_height=cam_height, scale=scale, up_axis=up_axis,
                     ref_distance=ref_distance, ref_points=ref_points)
     wor = world_model(job, voxel=voxel, cluster_eps=cluster_eps)

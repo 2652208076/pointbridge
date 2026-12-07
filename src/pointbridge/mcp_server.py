@@ -55,6 +55,10 @@ TOOLS = [
                                "description": "x1,y1,z1,x2,y2,z2 in the aligned cloud"},
                 "engine": {"type": "string", "enum": ["auto", "native", "colmap"],
                            "description": "reconstruction backend; auto = COLMAP if pycolmap is installed"},
+                "global_ba": {"type": "boolean",
+                              "description": "after merging chunk windows, run a pose-only global "
+                                             "refinement (points fixed); adopted only when the median "
+                                             "reprojection drops by >= 1% (default true)"},
             },
             "required": ["video"],
         },
@@ -83,7 +87,10 @@ TOOLS = [
                                        "chunk_overlap": {"type": "integer"},
                                        "dense_features": {"type": "integer"},
                                        "engine": {"type": "string",
-                                                  "enum": ["auto", "native", "colmap"]}},
+                                                  "enum": ["auto", "native", "colmap"]},
+                                       "global_ba": {"type": "boolean",
+                                                     "description": "pose-only global refinement after "
+                                                                    "the chunk merge (default true)"}},
                         "required": ["job"]},
     },
     {
@@ -218,7 +225,8 @@ def _run_all(a: dict) -> dict:
                         cluster_eps=a.get("cluster_eps", 0.22),
                         chunk=a.get("chunk", 0), chunk_overlap=a.get("chunk_overlap", 18),
                         ref_distance=a.get("ref_distance"), ref_points=a.get("ref_points"),
-                        engine=a.get("engine", "auto"))
+                        engine=a.get("engine", "auto"),
+                        global_ba=a.get("global_ba", True))
 
 
 def _query(a: dict) -> dict:
@@ -277,7 +285,8 @@ DISPATCH = {
         densify=a.get("densify", True), max_points=a.get("max_points", 200_000),
         engine=a.get("engine", "auto"), chunk=a.get("chunk", 0),
         chunk_overlap=a.get("chunk_overlap", 18),
-        dense_features=a.get("dense_features", 6000)),
+        dense_features=a.get("dense_features", 6000),
+        global_ba=a.get("global_ba", True)),
     "pb_calibrate": lambda a: pipeline.calibrate(
         a["job"], cam_height=a.get("cam_height"), scale=a.get("scale"),
         up_axis=a.get("up_axis", "auto"), refine_ground=a.get("refine_ground", True),

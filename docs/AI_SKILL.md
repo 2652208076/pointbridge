@@ -72,6 +72,25 @@ pb_qa(job)     # 看 loop_cycle 这一项
 
 回答用户时注意两点：环过不代表每条边都好（弱边可能被另外两条拉正）；环不过时"剪掉的那条边"是排序得到的**最佳猜测**，不是判决——纯尺度偏差在三角环上对称，几何无法唯一指认。
 
+### G. 合并后要不要信"全局位姿精修"
+
+```
+pb_reconstruct(job, chunk=30, global_ba=True)     # 默认就开
+```
+
+合并完成后会固定三维点、只优化相机位姿（6 自由度/帧），然后用 `engine.json` 的 `chunked.global_ba` 判断这次精修到底干了什么：
+
+| 字段 | 含义 |
+|---|---|
+| `adopted` | 是否采纳。`false` 表示合并结果被保留 |
+| `median_before_px` → `median_after_px` | 精修前后的中位重投影 |
+| `gain_pct` | 相对降幅。**低于 1% 一律不采纳** |
+| `ms` / `iterations` | 开销（60 帧约 0.5 s，120 帧约 1.1 s） |
+
+怎么跟用户说："这一轮精修把中位从 1.899 降到 1.879 px（降 1.05%），采纳后 ATE 从 7.32 cm 到 7.18 cm"；如果 `adopted: false`，就说"门禁判定没有实质改善，保留了合并结果"——**不要**把 0.2% 说成优化成功。逐观测的定位噪声本身就在 2~3 px，这一层是这条流水线的天花板。
+
+另有一条容易误报的事：位姿好不等于米制尺寸对。相机高度锚定依赖地面平面，稀疏点云在地面附近没有主平面时，平面位置有 ±0.2 m 的不确定度，尺度相应有 ±14% 的误差（60 帧两圈实测：锚定后轨迹比真值长 17%）。要报米制尺寸，先看 `calibration.json.scale.anchored`、`camera_height_spread`，并优先用已知长度（`--ref-distance`）锚定。
+
 ## 2. 参数决策表
 
 | 现象 | 先看什么 | 怎么改 |
@@ -87,6 +106,8 @@ pb_qa(job)     # 看 loop_cycle 这一项
 | 网格是空的 | `export` 的 `mesh` 统计 | 占据栅格太稀：减小 `voxel`，或先补点 |
 | `loop_closure_px` 超 6 px | `pbridge loop <job>` 的 `pairs` 与 `closure` | 说明两次访问同一地点时位姿对不上：降低 `--loop-min-gap` 让更多重访进约束，或加 `--loop` 重跑重建 |
 | `loop_closure_px` 是 `n/a` | `engine.json.chunked.loop.candidates` | 真没回环（单向拍摄）属正常，不要当成缺陷报给用户 |
+| `global_ba.adopted` 为 `false` | `engine.json.chunked.global_ba.gain_pct` | 增益低于 1% 门槛，属正常（合并结果已到观测噪声层），不要当成失败 |
+| 锚定后米制尺寸偏大一成以上 | `calibration.json.scale.camera_height_units`、地面点高度直方图 | 地面平面不确定导致的锚定偏差：改用 `--ref-distance` 已知长度锚定，或补拍俯角下的地板 |
 
 ## 3. 说话方式（避免误导用户）
 

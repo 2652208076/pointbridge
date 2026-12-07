@@ -104,6 +104,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="skip loop closure (no revisit detection, no extra COLMAP pairs)")
     sp.add_argument("--loop-min-gap", type=int, default=12,
                     help="ignore frame pairs closer than N in time when looking for revisits")
+    sp.add_argument("--no-global-ba", action="store_true",
+                    help="skip the global pose-only refinement after merging chunk windows")
     sp.add_argument("--cluster-eps", type=float, default=0.22)
     sp.add_argument("--title")
     sp.add_argument("--engine", choices=["auto", "native", "colmap"], default="auto",
@@ -133,6 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--chunk-overlap", type=int, default=18)
     sp.add_argument("--no-loop", action="store_true")
     sp.add_argument("--loop-min-gap", type=int, default=12)
+    sp.add_argument("--no-global-ba", action="store_true")
     sp.add_argument("--no-clean", action="store_true")
     sp.add_argument("--clean-envelope", type=float, default=2.2)
     sp.add_argument("--clean-sigma", type=float, default=3.0)
@@ -253,7 +256,8 @@ def main(argv: list[str] | None = None) -> int:
                              chunk=args.chunk, chunk_overlap=args.chunk_overlap,
                              cluster_eps=args.cluster_eps, title=args.title,
                              engine=args.engine, loop_closure=not args.no_loop,
-                             loop_min_gap=args.loop_min_gap)
+                             loop_min_gap=args.loop_min_gap,
+                             global_ba=not args.no_global_ba)
             _out(s, js, _fmt_run(s))
             return 0
 
@@ -271,7 +275,8 @@ def main(argv: list[str] | None = None) -> int:
                                       chunk_overlap=args.chunk_overlap,
                                       dense_features=args.dense_features,
                                       loop_closure=not args.no_loop,
-                                      loop_min_gap=args.loop_min_gap)
+                                      loop_min_gap=args.loop_min_gap,
+                                      global_ba=not args.no_global_ba)
             _out(r, js, f"points {r['points']}  cameras {r['cameras']}  "
                         f"median reproj {r['median_reproj_px']} px  "
                         f"registered {r['registered_ratio'] * 100:.0f}%")

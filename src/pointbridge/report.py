@@ -167,12 +167,25 @@ def render_html(d: dict) -> str:
             if pruned.get("edge"):
                 cyc_note += f"，已剪掉边 {pruned['edge'][0]}↔{pruned['edge'][1]}"
             cyc_note += "。"
+        gb = d["chunked"].get("global_ba") or {}
+        ba_note = ""
+        if gb:
+            if gb.get("adopted"):
+                ba_note = (f" 合并后做了一轮全局位姿精修（点不动、只动相机）：{gb.get('cameras')} 台相机 "
+                           f"{gb.get('observations')} 条观测，重投影中位 {gb.get('median_before_px')} &rarr; "
+                           f"{gb.get('median_after_px')} px（降 {gb.get('gain_pct')}%，耗时 "
+                           f"{gb.get('ms')} ms / {gb.get('iterations')} 轮），已采纳。")
+            else:
+                ba_note = (f" 合并后试了全局位姿精修，重投影中位 {gb.get('median_before_px')} &rarr; "
+                           f"{gb.get('median_after_px')} px，只降 {gb.get('gain_pct')}%，低于 1% "
+                           f"采纳门槛，因此保留合并结果（观测定位噪声本身就在 2~3 px，"
+                           f"拧位姿只会引入新漂移）。")
         chunk_html = f"""
 <h2>分块图</h2>
 <p class="note">窗口 {d['chunked'].get('chunks_used')}/{d['chunked'].get('chunks')} 存活，
 全局一致性迭代 {d['chunked'].get('graph_iterations')} 轮，最差边残差
 {d['chunked'].get('max_edge_resid_frac', 0) * 100:.1f}%。其中 {loop_edges} 条是跨窗口回环边
-（用 PnP 把互不重叠的窗口钉在一起，没有共享帧也能成边）。{cyc_note}</p>
+（用 PnP 把互不重叠的窗口钉在一起，没有共享帧也能成边）。{cyc_note}{ba_note}</p>
 <table><tr><th>边</th><th>约束类型</th><th>帧数</th><th>残差（场景单位）</th><th>占场景跨度</th></tr>
 {''.join(chunk_rows)}</table>"""
 

@@ -171,3 +171,29 @@ def test_chunk_windows_cover_ends():
         assert wins[0][0] == 0 and wins[-1][-1] == n - 1
         for a, b in zip(wins, wins[1:]):
             assert set(a) & set(b), "consecutive windows must overlap"
+
+def test_voxel_dedup_keeps_obs_fields_aligned():
+    """合并去重时 XY 必须跟 OP/OF 一起过同一组掩码。
+
+    v0.10.0 第一版这里漏了：XY 保持原顺序，而 OP/OF 被剔过两轮，
+    全局 BA 于是拿别人的像素坐标做目标函数，报出 276 px 的假误差。
+    """
+    import numpy as np
+    from pointbridge import chunked
+
+    P = np.array([[0.0, 0, 0], [0.0, 0, 0], [1.0, 0, 0]], float)
+    C = np.zeros((3, 3), np.uint8)
+    E = np.array([0.2, 0.5, 0.2])
+    T = np.ones(3, np.int32)
+    OP = np.array([0, 1, 2, 0, 1], np.int64)
+    OF = np.array([0, 0, 0, 1, 1], np.int32)
+    XY = np.array([[10, 20], [30, 40], [50, 60], [70, 80], [90, 100]], np.float32)
+    expect = {(0, 0): XY[0], (0, 1): XY[3], (1, 0): XY[2]}
+    P2, _, _, _, OP2, OF2, XY2 = chunked._voxel_dedup(P, C, E, T, OP, OF, 0.5, XY)
+    assert len(OP2) == len(XY2) == len(OF2)
+    # 点 0 和点 1 同体素，误差小的点 0 留下来，点 2 独立
+    assert P2.shape[0] == 2
+    # 留下来的观测只剩点 0 与点 2，像素坐标必须一一对上
+    assert set(zip(OP2.tolist(), OF2.tolist())) == set(expect)
+    for k in range(len(OP2)):
+        assert np.allclose(XY2[k], expect[(int(OP2[k]), int(OF2[k]))])
