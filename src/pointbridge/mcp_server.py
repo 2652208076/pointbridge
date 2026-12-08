@@ -204,7 +204,13 @@ TOOLS = [
         "inputSchema": {"type": "object",
                         "properties": {"input": {"type": "string", "description": "mosaic.npz or PLY"},
                                        "out": {"type": "string", "description": "HTML output path"},
-                                       "title": {"type": "string"}},
+                                       "title": {"type": "string"},
+                                       "style": {"type": "string", "enum": ["paper", "classic"],
+                                                 "description": "classic = first-render silver-on-black look"},
+                                       "box": {"type": "array", "items": {"type": "number"},
+                                               "minItems": 6, "maxItems": 6,
+                                               "description": "crop box x0,y0,z0,x1,y1,z1"},
+                                       "note": {"type": "string"}},
                         "required": ["input", "out"]},
     },
     {
@@ -344,7 +350,9 @@ def _mosaic(a: dict) -> dict:
 
 def _lod(a: dict) -> dict:
     from . import lod
-    return lod.build(a["input"], a["out"], title=a.get("title") or "点云 LOD 浏览器")
+    return lod.build(a["input"], a["out"], title=a.get("title") or "点云 LOD 浏览器",
+                     style=a.get("style") or "paper", box=a.get("box"),
+                     note=a.get("note") or "拖拽旋转 · 滚轮缩放 · 双击复位")
 
 
 def _fit(a: dict) -> dict:

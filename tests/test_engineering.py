@@ -66,3 +66,20 @@ def test_lod_levels_monotonic_and_html(tmp_path):
     assert len(levels) >= 3
     raw = sum(len(base64.b64decode(lv["pos"])) for lv in levels)
     assert raw == 6000 * 12  # deltas together equal the cloud, no duplication
+
+
+def test_lod_classic_style_and_crop(tmp_path):
+    rng = np.random.default_rng(8)
+    pts = np.vstack([rng.normal(0, 8, (500, 3)) + [0, 30, 0],
+                     rng.normal(0, 30, (400, 3)) + [0, -0.2, 0]])
+    cols = rng.integers(40, 230, (900, 3), dtype=np.uint8)
+    np.savez(tmp_path / "cloud.npz", points=pts.astype(np.float32), colors=cols)
+    r = lod.build(tmp_path / "cloud.npz", tmp_path / "classic.html",
+                  title="经典", style="classic", box=(-40, 0.4, -40, 40, 80, 40))
+    assert r["style"] == "classic"
+    assert 400 < r["points"] < 900  # ground below y=0.4 and far outskirts dropped
+    html = (tmp_path / "classic.html").read_text(encoding="utf-8")
+    assert "#05070a" in html and "classic" in html and "正立面" in html
+    cc = lod.classic_colors(np.array([[180, 174, 160], [40, 40, 44]], np.uint8))
+    assert cc[0].mean() > cc[1].mean()
+    assert int(cc[0].mean()) > 150 and int(cc[1].mean()) < 120

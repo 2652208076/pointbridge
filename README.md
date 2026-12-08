@@ -69,6 +69,7 @@ job/
 | `pbridge fit <job> --out report.html` | 立面配准与偏差报告：尺度、旋转、残差、特征覆盖率 |
 | `pbridge mosaic --face west=job --out dir/` | 多立面拼合：各面独立配准、合并点云、覆盖场报告 |
 | `pbridge lod mosaic.npz --out page.html` | 渐进式 LOD 单文件页：2% 先出，分层追加 |
+| `pbridge lod c.npz --style classic --box …` | 黑底银点画风 + 画幅裁切，适合整栋展示 |
 | `pbridge loop <job>` | 回环审计：扫全序列找重访帧对，量极线残差（不重跑几何） |
 | `pbridge status <job>` | 阶段状态、耗时、是否 stale |
 | `pbridge query <job> --action summary\|objects\|height\|clearance\|path` | 查询世界模型 |
@@ -174,6 +175,9 @@ pbridge lod mosaic/mosaic.npz --out mosaic/lod.html --title "某某教堂"
   没拍的面直接标"无实测数据"，不用模板补。
 - `lod` 生成单文件渐进页：L0 只发 2%，之后按 2%→6%→15%→40%→100% 追加增量块，
   总数据量恰好等于原始点云；内联 Three.js，无 CDN。700k 点约 15 MB。
+- `--style classic` 是首版查看器的黑底银点画风：亮度阶冷钢蓝→暖白，点径 2 px；
+  `--box` 先裁掉地面和街区，`--note` 在 HUD 写清数据边界。
+- 正立面机位按包围盒的 z 正方向自动取景；页面支持 `?view=front|persp|aerial`。
 
 ## 两个重建引擎
 

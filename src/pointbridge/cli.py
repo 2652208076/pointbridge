@@ -278,6 +278,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("input", help="mosaic.npz or PLY")
     sp.add_argument("--out", required=True, help="HTML output path")
     sp.add_argument("--title", default="点云 LOD 浏览器")
+    sp.add_argument("--style", choices=["paper", "classic"], default="paper",
+                    help="paper = material colours on slate; classic = silver-on-black scan look")
+    sp.add_argument("--box", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"),
+                    help="crop to an axis-aligned box before building levels")
+    sp.add_argument("--note", default="拖拽旋转 · 滚轮缩放 · 双击复位")
 
     # loop
     sp = _sub("loop", help="loop-closure audit on an existing reconstruction")
@@ -517,8 +522,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "lod":
             from . import lod
-            r = lod.build(args.input, args.out, title=args.title)
-            _out(r, js, f"lod  {r['points']} points  levels {r['levels']}  "
+            r = lod.build(args.input, args.out, title=args.title, style=args.style,
+                         box=args.box, note=args.note)
+            _out(r, js, f"lod  {r['points']} points  style {r['style']}  levels {r['levels']}  "
                         f"{r['bytes'] / 1e6:.1f} MB\npage {r['out']}")
             return 0
 
