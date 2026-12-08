@@ -278,8 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("input", help="mosaic.npz or PLY")
     sp.add_argument("--out", required=True, help="HTML output path")
     sp.add_argument("--title", default="点云 LOD 浏览器")
-    sp.add_argument("--style", choices=["paper", "classic"], default="paper",
-                    help="paper = material colours on slate; classic = silver-on-black scan look")
+    sp.add_argument("--style", choices=["paper", "classic", "color"], default="paper",
+                    help="paper = material colours on slate; color = material colours on black; classic = silver scan")
     sp.add_argument("--box", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"),
                     help="crop to an axis-aligned box before building levels")
     sp.add_argument("--note", default="拖拽旋转 · 滚轮缩放 · 双击复位")

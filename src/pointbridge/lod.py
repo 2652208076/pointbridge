@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 LEVEL_FRACTIONS = (0.02, 0.06, 0.15, 0.40, 1.0)
-STYLES = ("paper", "classic")
+STYLES = ("paper", "classic", "color")
 THREE_PATH = Path(__file__).with_name("templates") / "three.min.js"
 
 
@@ -135,6 +135,14 @@ def build(src: str | Path, out: str | Path, *, title: str = "点云 LOD 浏览�
 
 def _style_bits(style: str) -> tuple[str, str, str]:
     """Return (background hex, material factory js, view-preset extras)."""
+    if style == "color":
+        return (
+            "#07090c",
+            """function makeMat(){
+  return new THREE.PointsMaterial({size:2.0, vertexColors:true, sizeAttenuation:false});
+}""",
+            "",
+        )
     if style == "classic":
         return (
             "#05070a",
@@ -184,7 +192,7 @@ backdrop-filter:blur(6px);transition:color .2s,border-color .2s,background .2s}
 const LEVELS = __LEVELS__, CENTER = __CENTER__, DIAG = __DIAG__, BOX = __BOX__, STYLE = '__STYLE__';
 __STYLEBITS__
 __MAT__
-if(STYLE === 'classic') document.body.classList.add('classic');
+if(STYLE !== 'paper') document.body.classList.add('classic');
 const renderer = new THREE.WebGLRenderer({antialias:true});
 renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
 renderer.setSize(innerWidth, innerHeight);

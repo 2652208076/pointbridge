@@ -176,7 +176,7 @@ pbridge lod mosaic/mosaic.npz --out mosaic/lod.html --title "某某教堂"
 - `lod` 生成单文件渐进页：L0 只发 2%，之后按 2%→6%→15%→40%→100% 追加增量块，
   总数据量恰好等于原始点云；内联 Three.js，无 CDN。700k 点约 15 MB。
 - `--style classic` 是首版查看器的黑底银点画风：亮度阶冷钢蓝→暖白，点径 2 px；
-  `--box` 先裁掉地面和街区，`--note` 在 HUD 写清数据边界。
+  `--style color` 保留构件原色，同样黑底。`--box` 先裁掉地面和街区，`--note` 写清数据边界。
 - 正立面机位按包围盒的 z 正方向自动取景；页面支持 `?view=front|persp|aerial`。
 
 ## 两个重建引擎

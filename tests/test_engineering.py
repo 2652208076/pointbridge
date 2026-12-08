@@ -83,3 +83,8 @@ def test_lod_classic_style_and_crop(tmp_path):
     cc = lod.classic_colors(np.array([[180, 174, 160], [40, 40, 44]], np.uint8))
     assert cc[0].mean() > cc[1].mean()
     assert int(cc[0].mean()) > 150 and int(cc[1].mean()) < 120
+
+    r2 = lod.build(tmp_path / "cloud.npz", tmp_path / "color.html",
+                   title="彩色", style="color", box=(-40, 0.4, -40, 40, 80, 40))
+    h2 = (tmp_path / "color.html").read_text(encoding="utf-8")
+    assert r2["style"] == "color" and "#07090c" in h2 and "vertexColors" in h2

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 
-VERSION = "0.19.0"
+VERSION = "0.19.1"
 SCHEMA = "pointbridge.world/1"
 
 
@@ -195,3 +195,4 @@ class NpEncoder(json.JSONEncoder):
         if isinstance(o, (np.floating,)):
             return float(o)
         return super().default(o)
+
